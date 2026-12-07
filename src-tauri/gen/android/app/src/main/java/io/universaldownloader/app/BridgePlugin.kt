@@ -71,21 +71,17 @@ class PickArgs {
 class BridgePlugin(private val activity: Activity) : Plugin(activity) {
     private var webView: WebView? = null
 
-    /** A link shared from another app, held until the interface asks for it. */
-    @Volatile
-    private var sharedText: String? = null
-
     private var askedForNotifications = false
 
     override fun load(webView: WebView) {
         this.webView = webView
         MediaStreamClient.install(webView)
-        receive(activity.intent)
         requestLegacyStorage()
     }
 
     override fun onNewIntent(intent: Intent) {
-        if (receive(intent)) {
+        // MainActivity has already put the text in SharedText.
+        if (SharedText.waiting) {
             // The page asks for the text itself; this only tells it to look.
             webView?.post {
                 webView?.evaluateJavascript(
@@ -94,15 +90,6 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
                 )
             }
         }
-    }
-
-    private fun receive(intent: Intent?): Boolean {
-        if (intent?.action != Intent.ACTION_SEND) return false
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return false
-        sharedText = text
-        // Consumed: a configuration change re-reads the same intent.
-        intent.action = null
-        return true
     }
 
     /** Android 10 and older need the storage permission to write to Downloads. */
@@ -141,8 +128,7 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun takeSharedText(invoke: Invoke) {
         val result = JSObject()
-        sharedText?.let { result.put("text", it) }
-        sharedText = null
+        SharedText.take()?.let { result.put("text", it) }
         invoke.resolve(result)
     }
 

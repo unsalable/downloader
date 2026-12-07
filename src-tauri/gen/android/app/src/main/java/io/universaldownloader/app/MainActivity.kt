@@ -1,5 +1,6 @@
 package io.universaldownloader.app
 
+import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
@@ -30,7 +31,18 @@ class MainActivity : TauriActivity() {
       @Suppress("DEPRECATION") // from Android 15, which this never reaches
       window.navigationBarColor = ContextCompat.getColor(this, R.color.app_background)
     }
+    // With a saved state the activity is being rebuilt, after Android dropped
+    // the app from memory or a configuration change, and its intent is still
+    // the one that first started it: a link long since dealt with. A new share
+    // that brought the app back comes through onNewIntent.
+    if (savedInstanceState == null) SharedText.receive(intent)
     super.onCreate(savedInstanceState)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    // Before super, which lets BridgePlugin tell the page to come and take it.
+    SharedText.receive(intent)
+    super.onNewIntent(intent)
   }
 
   /**
