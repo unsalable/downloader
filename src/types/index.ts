@@ -99,6 +99,108 @@ export interface MediaMetadata {
   tracks: TrackSummary[];
   /** The items of a carousel or gallery, to show and pick from. Empty otherwise. */
   items: GalleryItem[];
+  /**
+   * A playlist or channel, read as a list of links: `formats` is empty, `tracks`
+   * lists it, and the choices made apply to every item.
+   */
+  listing?: boolean;
+  /** The list a link to one video also names. */
+  listUrl?: string | null;
+  /** The subtitles it offers. */
+  subtitles?: SubtitleTrack[];
+  /** How many chapters the source marks. */
+  chapterCount?: number;
+  /** A song shared from a music service, and the recording found for it. */
+  song?: SongInfo | null;
+}
+
+/** A song as the music service describes it; see `MusicTags` in `model.rs`. */
+export interface SongInfo {
+  title: string;
+  artists: string[];
+  album: string | null;
+  albumArtist: string | null;
+  trackNumber: number | null;
+  discNumber: number | null;
+  releaseDate: string | null;
+  durationSec: number | null;
+  coverUrl: string | null;
+  isrc: string | null;
+  label: string | null;
+  pageUrl: string;
+  collection: string | null;
+  streamPage: string | null;
+  matched: SongCandidate | null;
+  candidates: SongCandidate[];
+  /** Looked for, and nothing good enough was found. */
+  notFound: boolean;
+}
+
+/** A recording on YouTube that may be a song. */
+export interface SongCandidate {
+  url: string;
+  videoId: string;
+  title: string;
+  artists: string;
+  album: string | null;
+  durationSec: number | null;
+  thumbnailUrl: string | null;
+  /** The song as the label published it, or an upload of it. */
+  kind: 'song' | 'video';
+  confidence: MatchConfidence;
+}
+
+export type SubtitleSource = 'openSubtitles' | 'subdl';
+
+/** Subtitles picked from a subtitle site; see `ExternalSubtitle` in `model.rs`. */
+export interface ExternalSubtitle {
+  source: SubtitleSource;
+  id: string;
+  language: string;
+  episode?: number | null;
+}
+
+export interface SubtitleQuery {
+  query: string;
+  year: number | null;
+  season: number | null;
+  episode: number | null;
+  /** ISO 639-1, as `tr`. */
+  language: string;
+}
+
+export interface SubtitleHit {
+  subtitle: ExternalSubtitle;
+  /** The release it was timed to. */
+  release: string;
+  title: string | null;
+  year: number | null;
+  season: number | null;
+  episode: number | null;
+  downloads: number | null;
+  trusted: boolean;
+  /** Translated by a machine rather than a person. */
+  machine: boolean;
+  hearingImpaired: boolean;
+}
+
+export interface SubtitleSearch {
+  hits: SubtitleHit[];
+  failures: { source: SubtitleSource; message: string }[];
+}
+
+export type LyricsMode = 'off' | 'embed' | 'file' | 'both';
+
+export type MatchConfidence = 'guess' | 'likely' | 'exact' | 'picked';
+
+/** One language of subtitles a video offers. */
+export interface SubtitleTrack {
+  language: string;
+  name: string | null;
+  /** Speech recognition or machine translation rather than a person. */
+  automatic: boolean;
+  /** Set when a page named the file: the app fetches it, not the engine. */
+  url?: string | null;
 }
 
 /** One song of an album or playlist. */
@@ -108,6 +210,18 @@ export interface TrackSummary {
   title: string;
   artists: string;
   durationSec: number | null;
+  /** Its own address, for an item that has one. */
+  url?: string | null;
+}
+
+/** A link the app has met before. */
+export interface KnownLink {
+  url: string;
+  /** Waiting or running right now, rather than finished. */
+  queued: boolean;
+  /** The finished file, which is still there. */
+  filePath: string | null;
+  downloadedAt: number | null;
 }
 
 /** One item of a carousel or gallery, for the grid it is picked from. */
@@ -152,11 +266,26 @@ export interface DownloadRequest {
   entry?: number | null;
   /** The sound track's language, where there are several. Null: the original. */
   audioLanguage?: string | null;
+  /** The list it was queued from, which names the folder it lands in. */
+  collection?: string | null;
+  /** The subtitles to fetch with a video. Null: none. */
+  subtitleLanguage?: string | null;
+  /** Write them into the video rather than beside it. */
+  embedSubtitles?: boolean;
+  /** Subtitles picked from a subtitle site, in place of the video's own. */
+  externalSubtitle?: ExternalSubtitle | null;
+  /** Also write each chapter as a file of its own, in a folder beside it. */
+  splitChapters?: boolean;
   /**
    * The page a link was found on, for a link the browser extension handed
    * over. Null for everything else: a link pasted into Home needs no headers.
    */
   source?: SourceContext | null;
+  /**
+   * How many connections a file may be split over. Null: automatic, a few
+   * and more while they help. 1 keeps it to one.
+   */
+  connections?: number | null;
 }
 
 /**
@@ -171,6 +300,26 @@ export interface SourceContext {
   /** Only for a link the page fetched by script, where the browser sends one. */
   origin?: string | null;
   userAgent?: string | null;
+  /** What the page's player was answered, for playlists no one can re-read. */
+  playlists?: CapturedPlaylist[];
+  /** The file the browser showed for a picked post, taken if the post fails. */
+  fallbackUrl?: string | null;
+  /** Subtitles the page's player loaded, as the browser received them. */
+  subtitles?: CapturedSubtitle[];
+}
+
+/** One playlist as the browser received it. */
+export interface CapturedPlaylist {
+  url: string;
+  text: string;
+}
+
+/** One subtitle file as the page's player received it: WebVTT. */
+export interface CapturedSubtitle {
+  url: string;
+  text: string;
+  lang: string;
+  label: string;
 }
 
 /**
@@ -192,6 +341,10 @@ export interface Handoff {
   origin: string | null;
   userAgent: string | null;
   thumbnail: string | null;
+  playlists?: CapturedPlaylist[];
+  subtitles?: CapturedSubtitle[];
+  /** The file the picked element showed, for a post the app cannot read. */
+  fallback?: string;
   /** Seconds since the epoch, stamped by the host. */
   receivedAt: number;
 }
@@ -202,6 +355,18 @@ export interface Handoff {
  * picture the user picked on the page.
  */
 export type HandoffKind = 'page' | 'stream' | 'video' | 'audio' | 'image';
+
+/** What to do when nothing is left to download. Lasts until it is done. */
+export type AfterQueue = 'nothing' | 'quit' | 'sleep' | 'shutdown';
+
+/** What the queue is waiting for and what comes after it. */
+export interface QueueOutlook {
+  /** When the schedule next lets the queue run, while it is keeping it back. */
+  heldUntil: string | null;
+  after: AfterQueue;
+  /** Seconds until `after` happens, once it has begun. */
+  countdown: number | null;
+}
 
 export type DownloadStatus =
   | 'queued'
@@ -237,6 +402,30 @@ export interface DownloadProgress {
   stageIndex: number;
   stageCount: number;
   resumable: boolean;
+  /**
+   * The pieces of a transfer split over several connections, in file order;
+   * absent for one fetched over a single connection or by the engine. Offsets
+   * are into the current stage's stream.
+   */
+  segments?: SegmentProgress[];
+  /** How many pieces of a fragmented stream (HLS, DASH) the engine fetches at once. */
+  fragmentsAtOnce?: number | null;
+  /**
+   * Set while the line is down and the download waits for it: when it tries
+   * again, in milliseconds since the epoch.
+   */
+  waitingForNetwork?: number | null;
+  /** The wait is for Wi-Fi: the phone is on mobile data and keeps off it. */
+  waitingForWifi?: boolean;
+}
+
+/** One piece of a split transfer: `[start, end)`, the first `received` bytes on disk. */
+export interface SegmentProgress {
+  start: number;
+  end: number;
+  received: number;
+  /** A connection is filling it right now. */
+  active: boolean;
 }
 
 /** A user-facing failure. `technical` is only shown behind "View details". */
@@ -356,6 +545,30 @@ export interface ConvertOptions {
   /** Frame rate for a video or a GIF. Null keeps the source's. */
   fps: number | null;
   audioBitrateKbps: number | null;
+  /** The most a converted video may weigh, in megabytes. Null: no limit. */
+  targetSizeMb?: number | null;
+}
+
+/** What is done with what a list already holds when it is followed. */
+export type SubscriptionBackfill = 'none' | 'top' | 'all';
+
+/** A channel or a list the user follows. */
+export interface Subscription {
+  id: number;
+  url: string;
+  title: string;
+  platform: PlatformId;
+  thumbnailUrl: string | null;
+  enabled: boolean;
+  skipShorts: boolean;
+  createdAt: number;
+  lastCheckedAt: number | null;
+  /** How many new items the latest reading queued. */
+  lastFound: number;
+  lastError: string | null;
+  failures: number;
+  /** The options each new item downloads with. */
+  template: DownloadRequest;
 }
 
 export interface ConvertRequest {
@@ -419,7 +632,10 @@ export type ExportQuality = 'maximum' | 'high' | 'balanced' | 'small';
 
 export interface ExportOptions {
   mode: ExportMode;
-  /** Target container, lowercased and without the dot: mp4, mkv, webm, mov. */
+  /**
+   * Target container, lowercased and without the dot: mp4, mkv, webm, mov, or
+   * one of `AUDIO_CONTAINERS` for the sound alone.
+   */
   container: string;
   videoCodec: VideoCodec;
   quality: ExportQuality;
@@ -450,6 +666,18 @@ export interface ExportOptions {
   soundPath: string | null;
   /** Linear gain on that sound, on the same scale as `volume`. */
   soundVolume: number;
+  /** Seconds the sound rises at the start and falls at the end. Sound-only exports. */
+  fadeInSec: number;
+  fadeOutSec: number;
+  /** Even the loudness out to a steady level. Sound-only exports. */
+  normalize: boolean;
+}
+
+/** Containers that hold the sound alone, each written in its own codec. */
+export const AUDIO_CONTAINERS = ['mp3', 'm4a', 'opus', 'flac', 'wav'] as const;
+
+export function isAudioContainer(container: string): boolean {
+  return (AUDIO_CONTAINERS as readonly string[]).includes(container);
 }
 
 export interface ExportRequest {
@@ -582,7 +810,14 @@ export interface TimelineState {
 }
 
 export type ThemePreference = 'dark' | 'light' | 'system';
+export type UiStyle = 'standard' | 'hyperOs' | 'oneUi';
 export type LanguageCode = 'en' | 'tr';
+
+export interface DeviceUiHint {
+  recommended: Exclude<UiStyle, 'standard'> | null;
+  osName: string | null;
+  supportsBlur: boolean;
+}
 
 export interface Settings {
   // General
@@ -593,6 +828,37 @@ export interface Settings {
   notificationsEnabled: boolean;
   notifyOnComplete: boolean;
   notifyOnError: boolean;
+  /**
+   * Look for a newer build by itself: the desktop fetches and installs it,
+   * the phone offers it. Off, only the About page's check does anything.
+   */
+  autoUpdate: boolean;
+  /** Carry on with the queue when the app opens, rather than bring it back paused. */
+  resumeOnLaunch: boolean;
+  /**
+   * A link the browser extension or another app sends goes straight into the
+   * queue with the default options, without opening on Home first.
+   */
+  quickDownload: boolean;
+  sessionFirst: boolean;
+  /** Keep a download's cover as a picture beside it. */
+  saveCover: boolean;
+  /** Where a song's lyrics from LRCLIB go. */
+  lyrics?: LyricsMode;
+  /** Keys for the subtitle sites; empty leaves a site out. */
+  opensubtitlesApiKey?: string;
+  opensubtitlesUsername?: string;
+  opensubtitlesPassword?: string;
+  subdlApiKey?: string;
+  /** On a phone, start downloads only off mobile data. */
+  wifiOnly: boolean;
+  /** Take the parts SponsorBlock marks out of a YouTube download. */
+  skipSponsors: boolean;
+  /** How often each followed list is read again, in hours. */
+  subscriptionIntervalHours: number;
+  /** New items of a followed list start by themselves; off, they wait paused. */
+  subscriptionAutoDownload: boolean;
+  subscriptionNotify: boolean;
 
   // Downloads
   downloadDir: string;
@@ -602,12 +868,25 @@ export interface Settings {
   maxConcurrentDownloads: number;
   autoRetryCount: number;
   filenameTemplate: string;
+  /** Connections one download may open on a host that allows splitting. */
+  connectionsPerDownload: number;
+  /** Write tags, a cover and chapters into a finished file. */
+  embedMetadata: boolean;
+  /** The most all downloads together may take, in KB/s. Zero is no limit. */
+  speedLimitKb: number;
+  /** Run the queue only between these two times, `HH:MM`. */
+  scheduleEnabled: boolean;
+  scheduleStart: string;
+  scheduleEnd: string;
 
   // Appearance
   theme: ThemePreference;
   language: LanguageCode;
   reduceMotion: boolean;
   showAnimatedBackground: boolean;
+  uiStyle?: UiStyle;
+  uiStyleBrandAccent?: boolean;
+  amoledDark?: boolean;
 
   // Performance
   lowResourceMode: boolean;
@@ -719,10 +998,50 @@ export interface DiagnosticsSnapshot {
  */
 export type BridgeSessionState = 'none' | 'fresh' | 'stale';
 
+/** A site whose browser session the app can keep. */
+export type BridgeSite = 'youtube' | 'tiktok' | 'reddit' | 'x' | 'other';
+
+export type TransferPhase = 'waiting' | 'sending' | 'sent' | 'expired' | 'cancelled' | 'failed';
+
+/** `qr` is an SVG data URI, for an `<img>`. */
+export type TransferStart =
+  | {
+      outcome: 'ready';
+      qr: string;
+      addresses: string[];
+      port: number;
+      /** Seconds since the epoch, by this computer's clock. */
+      expiresAt: number;
+      sites: BridgeSite[];
+    }
+  | { outcome: 'noNetwork' }
+  | { outcome: 'nothingToSend' };
+
+export type TransferRefusal =
+  | 'invalid'
+  | 'expired'
+  | 'used'
+  | 'unreachable'
+  | 'rejected'
+  | 'tampered'
+  | 'empty';
+
+export type TransferReceipt =
+  | { outcome: 'received'; sites: BridgeSite[] }
+  | { outcome: 'refused'; reason: TransferRefusal };
+
 /**
  * Everything the app knows about the browser link without decrypting anything.
  * Nothing here describes a cookie -- see the header of `bridge/protocol.rs`.
  */
+/** Where the app keeps the unpacked extension, and the version in it. */
+export interface ExtensionFolder {
+  path: string;
+  version: string | null;
+  /** The signed Firefox add-on beside the folder, when this build carries one. */
+  firefoxPath: string | null;
+}
+
 export interface BridgeStatus {
   supported: boolean;
   /** Whether there is a published extension to send the user to. */
@@ -741,6 +1060,8 @@ export interface BridgeStatus {
   session: BridgeSessionState;
   /** TikTok's, lent by the extension's own switch for it. */
   tiktokSession: BridgeSessionState;
+  redditSession: BridgeSessionState;
+  xSession: BridgeSessionState;
   /** Seconds since the epoch, as `lastPushAt`. */
   tiktokLastPushAt: number | null;
   /**

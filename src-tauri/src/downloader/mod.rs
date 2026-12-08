@@ -8,12 +8,23 @@
 //! Stream URLs are resolved here rather than reused from the analyze step: they
 //! are signed and expire, so a download that was queued an hour ago still has
 //! to ask for fresh ones.
+//!
+//! The queue that runs downloads in turn, retries them and keeps them across
+//! restarts is [`queue`], and the hours it keeps and what it does when it runs
+//! out are [`schedule`].
 
 pub mod control;
+pub mod cuts;
 pub mod engine_dl;
+pub mod host_limits;
 pub mod http;
 pub mod plan;
+pub mod queue;
+pub mod schedule;
+pub mod segmented;
 pub mod speed;
+pub mod subtitles;
+pub mod throttle;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,8 +34,9 @@ use crate::model::{
     DownloadProgress, DownloadRequest, DownloadStage, MediaFormat, MediaMetadata,
     MusicTags, PlatformId, SourceContext,
 };
-use crate::settings::Settings;
-use crate::{ffmpeg, filename, log_debug, log_info, paths, providers};
+use crate::settings::{LyricsMode, Settings};
+use crate::media::ffmpeg;
+use crate::{filename, log_debug, log_info, paths, providers};
 
 use control::TaskControl;
 use plan::DownloadPlan;
@@ -115,6 +127,12 @@ impl Aggregator {
             stage_index: self.stage_index,
             stage_count: self.stage_count,
             resumable: sample.resumable,
+            // The current stream's own pieces; the detail window draws them
+            // against that stream, not against the whole download.
+            segments: sample.segments.clone(),
+            fragments_at_once: None,
+            waiting_for_network: None,
+            waiting_for_wifi: false,
         }
     }
 
@@ -136,6 +154,10 @@ impl Aggregator {
             stage_index: self.stage_count,
             stage_count: self.stage_count,
             resumable: false,
+            segments: Vec::new(),
+            fragments_at_once: None,
+            waiting_for_network: None,
+            waiting_for_wifi: false,
         }
     }
 }
@@ -163,6 +185,7 @@ pub async fn execute(
     // for this request, and one made with them is no answer for the next
     // request of the same address that has none.
     let metadata = if let Some(source) = request.source.as_ref() {
+        providers::instagram::pace_download(&request.url, || control.interrupted()).await?;
         providers::analyze_with_source(&request.url, settings, Some(source)).await?
     } else {
         match providers::recent_analysis(&request.url, settings) {
@@ -171,6 +194,7 @@ pub async fn execute(
                 metadata
             }
             None => {
+                providers::instagram::pace_download(&request.url, || control.interrupted()).await?;
                 let metadata = providers::analyze(&request.url, settings).await?;
                 // The other items of a gallery are queued behind this one and
                 // can share it, rather than each asking the platform again.
@@ -185,7 +209,10 @@ pub async fn execute(
         Err(err) => Err(err),
     };
     let result = match item {
-        Ok(item) => download_analyzed(task_id, request, settings, control, on_update, &temp_dir, item).await,
+        Ok(item) => {
+            download_analyzed(task_id, request, settings, Arc::clone(&control), &mut *on_update, &temp_dir, item)
+                .await
+        }
         Err(err) => Err(err),
     };
     // The streams it named may be what failed; a retry has to look again. A
@@ -193,7 +220,51 @@ pub async fn execute(
     if matches!(&result, Err(err) if !matches!(err, AppError::Canceled)) {
         providers::forget_analysis(&request.url);
     }
-    result
+    match result {
+        Err(err) if worth_the_fallback(&err) => match fallback_request(request) {
+            Some(fallback) => {
+                log_info!(
+                    "downloader",
+                    "task {task_id}: the post could not be downloaded ({err}); taking the file the browser showed"
+                );
+                Box::pin(execute(task_id, &fallback, settings, control, on_update))
+                    .await
+                    .map_err(|_| err)
+            }
+            None => Err(err),
+        },
+        other => other,
+    }
+}
+
+/// Whether a failed download is one the browser's own file might get past:
+/// not one that stopped for the user, the disk or a missing tool.
+fn worth_the_fallback(err: &AppError) -> bool {
+    !matches!(
+        err,
+        AppError::Canceled
+            | AppError::DiskFull
+            | AppError::Permission(_)
+            | AppError::FfmpegMissing
+            | AppError::EngineMissing
+    )
+}
+
+/// The same download, of the file the browser showed for the picked post, or
+/// `None` when the browser sent none. It goes with the page's headers and
+/// without a second fallback, and as the whole of that file rather than one
+/// item of the post.
+fn fallback_request(request: &DownloadRequest) -> Option<DownloadRequest> {
+    let source = request.source.as_ref()?;
+    let fallback = source.fallback_url.clone().filter(|fallback| *fallback != request.url)?;
+    Some(DownloadRequest {
+        url: providers::detect::unwrapped(&fallback).unwrap_or(fallback),
+        entry: None,
+        video_format_id: None,
+        audio_format_id: None,
+        source: Some(SourceContext { fallback_url: None, ..source.clone() }),
+        ..request.clone()
+    })
 }
 
 /// What [`execute`] would fetch for `request`, worked out the way it works it
@@ -314,6 +385,20 @@ async fn download_analyzed(
     // Before anything is named after it: the file, the finished task and the
     // history entry all take their title from here.
     let (metadata, plan) = settle(metadata, request)?;
+    // A number chosen for this download stands for both ways of fetching it:
+    // the app's own connections and the engine's pieces of a stream.
+    let chosen;
+    let settings = match request.connections {
+        Some(count) => {
+            chosen = Settings {
+                connections_per_download: count.clamp(1, segmented::MAX_CONNECTIONS),
+                ..settings.clone()
+            };
+            &chosen
+        }
+        None => settings,
+    };
+    let adaptive = request.connections.is_none();
     let headers = request
         .source
         .as_ref()
@@ -341,6 +426,10 @@ async fn download_analyzed(
             .unwrap_or_else(|| settings.download_dir.clone()),
     );
     std::fs::create_dir_all(&output_dir)?;
+    let output_dir = match request.collection.as_deref() {
+        Some(name) => collection_dir(&output_dir, name),
+        None => output_dir,
+    };
 
     let final_path = target_path(&output_dir, settings, &metadata, &plan, request.entry.is_some());
     log_debug!(
@@ -354,10 +443,10 @@ async fn download_analyzed(
     let mut aggregate = Aggregator::new(plan.estimated_bytes, plan.stage_count());
 
     let produced = if plan.needs_engine {
-        run_via_engine(task_id, &plan, &metadata, &headers, page_url, settings, &control, &mut aggregate, on_update, temp_dir)
+        run_via_engine(task_id, &plan, &metadata, &headers, page_url, request.source.as_ref(), settings, &control, &mut aggregate, on_update, temp_dir)
             .await?
     } else {
-        match run_natively(task_id, &plan, &metadata, settings, &control, &mut aggregate, on_update, temp_dir).await {
+        match run_natively(task_id, &plan, &metadata, settings, adaptive, &control, &mut aggregate, on_update, temp_dir).await {
             Ok(path) => path,
             // A CDN that refuses a plain ranged GET is not necessarily refusing
             // us: several hosts only serve a stream to the session that
@@ -370,7 +459,7 @@ async fn download_analyzed(
                 );
                 cleanup_task_files(task_id);
                 aggregate = Aggregator::new(plan.estimated_bytes, 1 + u32::from(plan.convert_to.is_some()));
-                run_via_engine(task_id, &plan, &metadata, &headers, page_url, settings, &control, &mut aggregate, on_update, temp_dir)
+                run_via_engine(task_id, &plan, &metadata, &headers, page_url, request.source.as_ref(), settings, &control, &mut aggregate, on_update, temp_dir)
                     .await
                     // The engine failing here is the same refusal seen from
                     // another angle; the access error is the one that explains
@@ -395,17 +484,117 @@ async fn download_analyzed(
 
     // A song shared from a music service is named and tagged as that song,
     // not as the upload its sound came from.
-    let produced = match metadata.music.as_ref() {
-        Some(song) if plan.video.is_none() && plan.image.is_none() => {
+    let song = metadata.music.as_ref().filter(|_| plan.video.is_none() && plan.image.is_none());
+    let lyrics = match song {
+        Some(song) if settings.lyrics != LyricsMode::Off => crate::providers::lyrics::find(song, settings).await,
+        _ => None,
+    };
+    let produced = match song {
+        Some(song) => {
             on_update(aggregate.processing(DownloadStage::Finalizing, Some(98.0)));
-            tag_song(task_id, &produced, song, settings, &control, temp_dir).await?
+            let words = lyrics.as_ref().filter(|_| settings.lyrics.embeds()).and_then(|lyrics| lyrics.text());
+            tag_song(task_id, &produced, song, words.as_deref(), settings, &control, temp_dir).await?
+        }
+        None => produced,
+    };
+
+    // Sponsored parts out of a YouTube download, when asked. The chapters
+    // move with what is left, for the file and for a split by chapters.
+    let mut metadata = metadata;
+    let produced = match (settings.skip_sponsors, metadata.duration_sec, cuts::youtube_id(&metadata.canonical_url).or_else(|| cuts::youtube_id(&metadata.url))) {
+        (true, Some(length), Some(id)) if plan.image.is_none() && metadata.music.is_none() => {
+            on_update(aggregate.processing(DownloadStage::Finalizing, Some(95.0)));
+            let (file, kept) = cuts::take_out_sponsors(task_id, produced, &id, length, settings, &control, temp_dir).await?;
+            if !kept.is_empty() {
+                metadata.file_tags.chapters = cuts::shift_chapters(&metadata.file_tags.chapters, &kept);
+            }
+            file
         }
         _ => produced,
     };
 
+    let subtitle = match (request.external_subtitle.as_ref(), request.subtitle_language.as_deref()) {
+        _ if plan.video.is_none() => None,
+        (Some(picked), _) => {
+            on_update(aggregate.processing(DownloadStage::Finalizing, Some(96.0)));
+            let stem = temp_dir.join(format!("{task_id}.subtitle"));
+            match crate::providers::subsearch::fetch(picked, &stem, settings).await {
+                Ok(path) => Some(FetchedSubtitle {
+                    path,
+                    language: picked.language.clone(),
+                }),
+                Err(err) => {
+                    log_info!("downloader", "task {task_id}: the picked subtitles could not be had: {err}");
+                    None
+                }
+            }
+        }
+        (None, Some(wanted)) => {
+            on_update(aggregate.processing(DownloadStage::Finalizing, Some(96.0)));
+            fetch_subtitle(task_id, &metadata, wanted, &headers, request.source.as_ref(), settings, temp_dir).await
+        }
+        (None, None) => None,
+    };
+    on_update(aggregate.processing(DownloadStage::Finalizing, Some(97.0)));
+    // A song was written with its own tags above, and a picture is its own file.
+    let describe = settings.embed_metadata && metadata.music.is_none() && plan.image.is_none();
+    let mut writing = |percent: Option<f64>| on_update(aggregate.processing(DownloadStage::Finalizing, percent));
+    let (produced, subtitle) = embed_extras(
+        task_id,
+        produced,
+        describe.then_some(&metadata),
+        subtitle,
+        request.embed_subtitles,
+        plan.video.is_some(),
+        settings,
+        &control,
+        temp_dir,
+        &mut writing,
+    )
+    .await?;
+
     // Move into place last, so the user's folder never holds a partial file.
     on_update(aggregate.processing(DownloadStage::Finalizing, Some(99.0)));
     let final_path = finalize(&produced, &final_path)?;
+    if let Some(subtitle) = subtitle {
+        subtitles::keep_beside(&final_path, &subtitle.path, &subtitle.language);
+    }
+    if let Some(lrc) = lyrics.as_ref().filter(|_| settings.lyrics.writes_file()).and_then(|lyrics| lyrics.lrc()) {
+        let beside = final_path.with_extension("lrc");
+        if !beside.exists() {
+            if let Err(err) = std::fs::write(&beside, lrc) {
+                log_info!("downloader", "task {task_id}: the lyrics were not kept: {err}");
+            }
+        }
+    }
+    if request.split_chapters && plan.image.is_none() {
+        let written = cuts::split_into_chapters(task_id, &final_path, &metadata.file_tags.chapters, &control).await?;
+        log_info!("downloader", "task {task_id}: wrote {written} chapters beside the file");
+    }
+    // The cover as a picture of its own, beside the file and named after it.
+    // Not for a picture, which is its own cover. Losing it loses no download.
+    if settings.save_cover && plan.image.is_none() {
+        let url = metadata.music.as_ref().and_then(|song| song.cover_url.as_deref()).or(metadata.thumbnail_url.as_deref());
+        if let Some(url) = url {
+            match fetch_cover(url, &temp_dir.join(format!("{task_id}.keep")), settings).await {
+                Some((fetched, _)) => {
+                    let extension = match fetched.extension().and_then(|ext| ext.to_str()) {
+                        Some("img") | None => "webp",
+                        Some(known) => known,
+                    };
+                    let beside = final_path.with_extension(extension);
+                    // Never over the download itself, nor over a file that is there.
+                    if beside != final_path && !beside.exists() {
+                        if let Err(err) = std::fs::copy(&fetched, &beside) {
+                            log_info!("downloader", "task {task_id}: the cover was not kept: {err}");
+                        }
+                    }
+                    let _ = std::fs::remove_file(&fetched);
+                }
+                None => log_info!("downloader", "task {task_id}: the cover could not be fetched"),
+            }
+        }
+    }
     let file_size = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
 
     let mut done = aggregate.processing(DownloadStage::Done, Some(100.0));
@@ -431,11 +620,13 @@ async fn download_analyzed(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn run_natively(
     task_id: &str,
     plan: &DownloadPlan,
     metadata: &MediaMetadata,
     settings: &Settings,
+    adaptive: bool,
     control: &Arc<TaskControl>,
     aggregate: &mut Aggregator,
     on_update: UpdateSink<'_>,
@@ -456,7 +647,7 @@ async fn run_natively(
         aggregate.enter(stage, stage_index);
         let path = ffmpeg::intermediate_path(temp_dir, task_id, "v", &format.container);
         let written =
-            fetch_format(&client, format, metadata.stream_page(), &path, settings, control, aggregate, on_update)
+            fetch_format(&client, format, metadata.stream_page(), &path, settings, adaptive, control, aggregate, on_update)
                 .await?;
         aggregate.finish_stage(written);
         video_path = Some(path);
@@ -467,7 +658,7 @@ async fn run_natively(
         aggregate.enter(DownloadStage::Audio, stage_index);
         let path = ffmpeg::intermediate_path(temp_dir, task_id, "a", &format.container);
         let written =
-            fetch_format(&client, format, metadata.stream_page(), &path, settings, control, aggregate, on_update)
+            fetch_format(&client, format, metadata.stream_page(), &path, settings, adaptive, control, aggregate, on_update)
                 .await?;
         aggregate.finish_stage(written);
         audio_path = Some(path);
@@ -530,6 +721,7 @@ async fn run_via_engine(
     metadata: &MediaMetadata,
     headers: &[(String, String)],
     page_url: Option<&str>,
+    source: Option<&SourceContext>,
     settings: &Settings,
     control: &Arc<TaskControl>,
     aggregate: &mut Aggregator,
@@ -540,9 +732,22 @@ async fn run_via_engine(
 
     let target = engine_target(plan, metadata, headers);
     let staged = ffmpeg::intermediate_path(temp_dir, task_id, "e", &plan.container);
+    let captured = source
+        .map(|source| providers::captured::prepare(&target.url, source))
+        .transpose()?
+        .flatten();
 
+    // A plain file the engine fetches over one connection; only a stream in
+    // pieces is fetched several pieces at a time.
+    let fragmented = plan.primary().is_some_and(|format| providers::engine::is_segmented(&format.protocol));
+    let fragments_at_once = fragmented.then(|| engine_dl::fragments_at_once(settings, false));
     let mut sink = |sample: http::ProgressSample| {
-        let progress = aggregate.sample(&sample);
+        if sample.finishing {
+            on_update(aggregate.processing(DownloadStage::Merging, sample.percent));
+            return;
+        }
+        let mut progress = aggregate.sample(&sample);
+        progress.fragments_at_once = fragments_at_once;
         on_update(progress);
     };
 
@@ -559,6 +764,7 @@ async fn run_via_engine(
             headers: &target.headers,
             page_url,
             sound_from_second: target.sound_from_second,
+            info_file: captured.as_ref().map(|file| file.path()),
         },
         settings,
         Arc::clone(control),
@@ -708,12 +914,14 @@ fn referer_for(page_url: &str) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn fetch_format(
     client: &reqwest::Client,
     format: &MediaFormat,
     page_url: &str,
     target: &Path,
     settings: &Settings,
+    adaptive: bool,
     control: &Arc<TaskControl>,
     aggregate: &mut Aggregator,
     on_update: UpdateSink<'_>,
@@ -734,6 +942,7 @@ async fn fetch_format(
         let progress = aggregate.sample(&sample);
         on_update(progress);
     };
+    let host_accepts = |worked: u32| host_limits::note(url, worked);
 
     http::fetch(
         client,
@@ -742,11 +951,177 @@ async fn fetch_format(
             headers: &headers,
             target,
             low_resource: settings.low_resource_mode,
+            connections: host_limits::allowed(url, settings.connections_per_download),
+            adaptive,
+            throttle: Some(throttle::shared()),
+            host_accepts: Some(&host_accepts),
         },
         Arc::clone(control),
         &mut sink,
     )
     .await
+}
+
+struct FetchedSubtitle {
+    path: PathBuf,
+    language: String,
+}
+
+/// The subtitles asked for, when this video has them.
+async fn fetch_subtitle(
+    task_id: &str,
+    metadata: &MediaMetadata,
+    wanted: &str,
+    headers: &[(String, String)],
+    source: Option<&SourceContext>,
+    settings: &Settings,
+    temp_dir: &Path,
+) -> Option<FetchedSubtitle> {
+    let track = subtitles::pick(&metadata.subtitles, wanted)?;
+    let stem = temp_dir.join(format!("{task_id}.subtitle"));
+    let captured = source
+        .and_then(|source| source.subtitles.iter().find(|captured| Some(captured.url.as_str()) == track.url.as_deref()));
+    if let Some(captured) = captured {
+        let path = subtitles::write_captured(&captured.text, &stem, &track.language)?;
+        return Some(FetchedSubtitle { path, language: track.language.clone() });
+    }
+    let path = subtitles::fetch(
+        subtitles::FetchTarget {
+            page: metadata.stream_page(),
+            file: track.url.as_deref(),
+            language: &track.language,
+            headers,
+            stem: &stem,
+        },
+        settings,
+    )
+    .await?;
+    Some(FetchedSubtitle {
+        path,
+        language: track.language.clone(),
+    })
+}
+
+/// Write a file's tags, cover and chapters and, when asked, its subtitles into
+/// it, or hand the subtitles back to go beside it: where the container takes
+/// none, where there is no FFmpeg, and where the attempt fails.
+///
+/// All in one pass, since each is a whole copy of the file. None of it is worth
+/// failing over: anything short of a cancel keeps the file as it is.
+#[allow(clippy::too_many_arguments)]
+async fn embed_extras(
+    task_id: &str,
+    produced: PathBuf,
+    describe: Option<&MediaMetadata>,
+    subtitle: Option<FetchedSubtitle>,
+    embed_subtitle: bool,
+    has_picture: bool,
+    settings: &Settings,
+    control: &Arc<TaskControl>,
+    temp_dir: &Path,
+    on_progress: &mut (dyn FnMut(Option<f64>) + Send),
+) -> AppResult<(PathBuf, Option<FetchedSubtitle>)> {
+    let container = produced
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let inside = subtitle
+        .as_ref()
+        .filter(|_| embed_subtitle && ffmpeg::subtitle_codec(&container).is_some());
+    if crate::tools::ffmpeg_path().is_none() || (describe.is_none() && inside.is_none()) {
+        return Ok((produced, subtitle));
+    }
+
+    let tags = describe.map(file_tags).unwrap_or_default();
+    let chapters = describe
+        .filter(|metadata| !metadata.file_tags.chapters.is_empty())
+        .and_then(|metadata| {
+            let path = temp_dir.join(format!("{task_id}.chapters"));
+            std::fs::write(&path, ffmpeg::chapter_file(&metadata.file_tags.chapters)).ok()?;
+            Some(path)
+        });
+    let cover = match describe.and_then(|metadata| metadata.thumbnail_url.as_deref()) {
+        Some(url) if ffmpeg::holds_cover(&container) => {
+            fetch_cover(url, &temp_dir.join(format!("{task_id}.cover")), settings).await
+        }
+        _ => None,
+    };
+
+    let output = ffmpeg::intermediate_path(temp_dir, task_id, "x", &container);
+    let args = ffmpeg::embed_args(
+        &produced,
+        &output,
+        &ffmpeg::Embedding {
+            has_picture,
+            tags: &tags,
+            chapters: chapters.as_deref(),
+            cover: cover.as_ref().map(|(path, art)| (path.as_path(), *art)),
+            subtitle: inside.map(|subtitle| (subtitle.path.as_path(), subtitle.language.as_str())),
+        },
+    );
+    // A stream copy writes about as much as it reads, and with no duration to
+    // go by that is the only measure of a pass that takes a film minutes.
+    let reading = std::fs::metadata(&produced).map(|meta| meta.len()).unwrap_or(0);
+    let mut written = |progress: ffmpeg::FfmpegProgress| {
+        if reading > 0 {
+            on_progress(Some((progress.bytes_written as f64 / reading as f64 * 100.0).clamp(0.0, 99.0).floor()));
+        }
+    };
+    let result = ffmpeg::run_with_progress(&args, None, Arc::clone(control), &mut written).await;
+    for path in [chapters, cover.map(|(path, _)| path)].into_iter().flatten() {
+        let _ = std::fs::remove_file(path);
+    }
+
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&produced);
+            match (inside.is_some(), subtitle) {
+                (true, Some(subtitle)) => {
+                    let _ = std::fs::remove_file(&subtitle.path);
+                    Ok((output, None))
+                }
+                (_, subtitle) => Ok((output, subtitle)),
+            }
+        }
+        Err(AppError::Canceled) => {
+            let _ = std::fs::remove_file(&output);
+            Err(AppError::Canceled)
+        }
+        Err(err) => {
+            log_info!("downloader", "task {task_id}: nothing could be written into the file: {err}");
+            let _ = std::fs::remove_file(&output);
+            Ok((produced, subtitle))
+        }
+    }
+}
+
+/// The tags a download is written with. The address goes in as the comment, so
+/// a file can always be traced to where it came from.
+fn file_tags(metadata: &MediaMetadata) -> Vec<(&'static str, String)> {
+    let credits = &metadata.file_tags;
+    let mut tags = vec![
+        ("title", credits.track.clone().unwrap_or_else(|| metadata.title.clone())),
+        ("comment", metadata.canonical_url.clone()),
+    ];
+    if let Some(artist) = credits.artist.as_ref().or(metadata.creator.as_ref()) {
+        tags.push(("artist", artist.clone()));
+    }
+    if let Some(album) = &credits.album {
+        tags.push(("album", album.clone()));
+    }
+    if let Some(description) = &metadata.description {
+        tags.push(("description", description.clone()));
+    }
+    if let Some(day) = metadata.upload_date.as_deref().and_then(dashed_date) {
+        tags.push(("date", day));
+    }
+    tags
+}
+
+/// `20260103` as `2026-01-03`.
+fn dashed_date(raw: &str) -> Option<String> {
+    (raw.len() == 8 && raw.is_ascii()).then(|| format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8]))
 }
 
 /// Write a song's tags and cover into the file that was downloaded for it.
@@ -757,6 +1132,7 @@ async fn tag_song(
     task_id: &str,
     produced: &Path,
     song: &MusicTags,
+    lyrics: Option<&str>,
     settings: &Settings,
     control: &Arc<TaskControl>,
     temp_dir: &Path,
@@ -780,7 +1156,7 @@ async fn tag_song(
         produced,
         cover.as_ref().map(|(path, art)| (path.as_path(), *art)),
         &tagged,
-        &song_tags(song),
+        &song_tags(song, lyrics),
     );
     let mut quiet = |_: ffmpeg::FfmpegProgress| {};
     let result = ffmpeg::run_with_progress(&args, None, Arc::clone(control), &mut quiet).await;
@@ -807,7 +1183,7 @@ async fn tag_song(
 
 /// The tags a song is written with, under the names FFmpeg maps onto each
 /// container's own.
-fn song_tags(song: &MusicTags) -> Vec<(&'static str, String)> {
+fn song_tags(song: &MusicTags, lyrics: Option<&str>) -> Vec<(&'static str, String)> {
     let mut tags = vec![("title", song.title.clone()), ("artist", song.artist_line())];
     if let Some(album) = &song.album {
         tags.push(("album", album.clone()));
@@ -818,8 +1194,25 @@ fn song_tags(song: &MusicTags) -> Vec<(&'static str, String)> {
     if let Some(number) = song.track_number {
         tags.push(("track", number.to_string()));
     }
+    if let Some(number) = song.disc_number {
+        tags.push(("disc", number.to_string()));
+    }
     if let Some(date) = &song.release_date {
         tags.push(("date", date.clone()));
+    }
+    // FFmpeg drops these from an M4A, which has no field for them.
+    if let Some(isrc) = &song.isrc {
+        tags.push(("ISRC", isrc.clone()));
+    }
+    if let Some(label) = &song.label {
+        tags.push(("publisher", label.clone()));
+    }
+    if let Some(lyrics) = lyrics {
+        tags.push(("lyrics", lyrics.to_string()));
+    }
+    // A local file of a playlist has no page of its own.
+    if song.page_url.starts_with("https://") && !song.page_url.contains('#') {
+        tags.push(("comment", song.page_url.clone()));
     }
     tags
 }
@@ -845,6 +1238,20 @@ async fn fetch_cover(url: &str, stem: &Path, settings: &Settings) -> Option<(Pat
     Some((path, art))
 }
 
+/// The folder an album or playlist gathers in, or `output_dir` itself when its
+/// name leaves nothing a folder can be called or the folder cannot be made.
+fn collection_dir(output_dir: &Path, name: &str) -> PathBuf {
+    let name = filename::sanitize_component(name);
+    if name.is_empty() {
+        return output_dir.to_path_buf();
+    }
+    let dir = output_dir.join(filename::truncate_stem(&name, 80));
+    match std::fs::create_dir_all(&dir) {
+        Ok(()) => dir,
+        Err(_) => output_dir.to_path_buf(),
+    }
+}
+
 /// Where a finished download goes.
 ///
 /// A song is named for itself -- who made it, then its name -- and one queued
@@ -858,20 +1265,8 @@ fn target_path(
     from_collection: bool,
 ) -> PathBuf {
     if let Some(song) = metadata.music.as_ref().filter(|_| plan.video.is_none()) {
-        let folder = song
-            .collection
-            .as_deref()
-            .filter(|_| from_collection)
-            .map(filename::sanitize_component)
-            .filter(|name| !name.is_empty());
-        let dir = match folder {
-            Some(name) => {
-                let dir = output_dir.join(filename::truncate_stem(&name, 80));
-                match std::fs::create_dir_all(&dir) {
-                    Ok(()) => dir,
-                    Err(_) => output_dir.to_path_buf(),
-                }
-            }
+        let dir = match song.collection.as_deref().filter(|_| from_collection) {
+            Some(name) => collection_dir(output_dir, name),
             None => output_dir.to_path_buf(),
         };
         let artists = song.artist_line();
@@ -919,13 +1314,31 @@ fn target_path(
     let date = metadata
         .upload_date
         .as_deref()
-        .and_then(|raw| {
-            (raw.len() == 8).then(|| format!("{}-{}-{}", &raw[0..4], &raw[4..6], &raw[6..8]))
-        })
+        .and_then(dashed_date)
         .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
 
+    // The template's folders, under the download folder. One that cannot be
+    // made leaves the file in the download folder rather than failing it.
+    let folders = filename::render_folders(
+        &settings.filename_template,
+        &filename::NameContext {
+            title: &metadata.title,
+            creator: metadata.creator.as_deref(),
+            quality: &plan.quality_label,
+            platform: metadata.platform.slug(),
+            date: &date,
+            ext: &plan.container,
+        },
+    );
+    let nested = folders.iter().fold(output_dir.to_path_buf(), |dir, folder| dir.join(folder));
+    let dir = if folders.is_empty() || std::fs::create_dir_all(&nested).is_err() {
+        output_dir.to_path_buf()
+    } else {
+        nested
+    };
+
     filename::build_output_path(
-        output_dir,
+        &dir,
         &settings.filename_template,
         &filename::NameContext {
             title: &metadata.title,
@@ -1003,6 +1416,45 @@ mod tests {
     use crate::model::FormatKind;
 
     #[test]
+    fn a_files_tags_prefer_the_credits_over_the_upload() {
+        let mut metadata = providers::tests_support::blank();
+        metadata.title = "Song (Official Video)".into();
+        metadata.creator = Some("Label".into());
+        metadata.upload_date = Some("20260103".into());
+        metadata.description = Some("About it".into());
+
+        let tags = file_tags(&metadata);
+        assert!(tags.contains(&("title", "Song (Official Video)".to_string())));
+        assert!(tags.contains(&("artist", "Label".to_string())));
+        assert!(tags.contains(&("date", "2026-01-03".to_string())));
+        assert!(tags.contains(&("description", "About it".to_string())));
+        assert!(tags.contains(&("comment", "https://example.test/x".to_string())));
+
+        metadata.file_tags.track = Some("Song".into());
+        metadata.file_tags.artist = Some("Singer".into());
+        metadata.file_tags.album = Some("Album".into());
+        let tags = file_tags(&metadata);
+        assert!(tags.contains(&("title", "Song".to_string())));
+        assert!(tags.contains(&("artist", "Singer".to_string())));
+        assert!(tags.contains(&("album", "Album".to_string())));
+        assert!(!tags.contains(&("artist", "Label".to_string())));
+    }
+
+    #[test]
+    fn a_list_gathers_in_a_folder_of_its_name() {
+        let root = std::env::temp_dir().join(format!("ud-collection-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dir = collection_dir(&root, "Live: 2026 / Part 1?");
+        assert!(dir.is_dir(), "{dir:?}");
+        assert_eq!(dir.parent(), Some(root.as_path()));
+        assert!(!dir.file_name().unwrap().to_string_lossy().contains(':'));
+        assert_eq!(collection_dir(&root, "   "), root, "nothing a folder can be called");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_referer_is_the_origin_of_the_page_the_media_came_from() {
         assert_eq!(
             referer_for("https://www.tiktok.com/@someone/video/123?is_from_webapp=1").as_deref(),
@@ -1035,6 +1487,12 @@ mod tests {
             platform: None,
             entry: None,
             audio_language: None,
+            collection: None,
+            subtitle_language: None,
+            external_subtitle: None,
+            embed_subtitles: false,
+            split_chapters: false,
+            connections: None,
             source,
         }
     }

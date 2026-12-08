@@ -1,5 +1,6 @@
 import type { DropdownOption } from '@/components/ui/Dropdown';
 import { getLanguage, translate } from '@/i18n';
+import { qualityText } from '@/lib/qualityLabel';
 import { formatBitrate, formatBytes, prettyCodec } from '@/lib/format';
 import type { DownloadMode, MediaFormat, MediaMetadata, QualityPreference } from '@/types';
 
@@ -13,6 +14,8 @@ import type { DownloadMode, MediaFormat, MediaMetadata, QualityPreference } from
  */
 
 export type QualityKey = string;
+
+const LIST_HEIGHTS = [2160, 1440, 1080, 720, 480, 360];
 
 export function encodeQuality(quality: QualityPreference): QualityKey {
   switch (quality.type) {
@@ -36,6 +39,7 @@ export function decodeQuality(key: QualityKey): QualityPreference {
 }
 
 export function availableModes(metadata: MediaMetadata): DownloadMode[] {
+  if (metadata.listing) return ['video', 'audio'];
   const modes: DownloadMode[] = [];
   if (metadata.formats.some((format) => format.hasVideo)) modes.push('video');
   if (metadata.formats.some((format) => format.hasAudio)) modes.push('audio');
@@ -52,13 +56,8 @@ export function qualityOptions(
   }
 
   if (mode === 'audio') {
-    const bitrates = [
-      ...new Set(
-        metadata.formats
-          .filter((format) => format.kind === 'audio' && format.abr != null)
-          .map((format) => Math.round(format.abr!)),
-      ),
-    ].sort((a, b) => b - a);
+    if (metadata.listing) return [{ value: 'best', label: translate('options.audioBest') }];
+    const bitrates = bitratesOf(metadata);
 
     return [
       { value: 'best', label: translate('options.audioBest') },
@@ -69,15 +68,26 @@ export function qualityOptions(
     ];
   }
 
+  // No item of a list has been read yet, so these are ceilings rather than
+  // renditions: each video takes the best it has up to the one chosen.
+  if (metadata.listing) {
+    return [
+      {
+        value: 'best',
+        label: translate('options.qualityBest'),
+        description: translate('options.qualityBestHint'),
+      },
+      { value: 'auto', label: translate('options.qualityAuto') },
+      ...LIST_HEIGHTS.map((height) => ({
+        value: `h:${height}` satisfies QualityKey,
+        label: translate('options.upTo', { height }),
+      })),
+    ];
+  }
+
   // Distinct heights, best first. A source that reports no height at all still
   // gets Best/Auto rather than an empty menu.
-  const heights = [
-    ...new Set(
-      metadata.formats
-        .filter((format) => format.hasVideo && format.height != null)
-        .map((format) => format.height!),
-    ),
-  ].sort((a, b) => b - a);
+  const heights = heightsOf(metadata);
 
   const options: DropdownOption<QualityKey>[] = [
     {
@@ -108,12 +118,89 @@ const VIDEO_CONTAINERS = ['mp4', 'webm', 'mkv'];
 const AUDIO_CONTAINERS = ['mp3', 'm4a', 'wav', 'opus'];
 const IMAGE_CONTAINERS = ['jpg', 'png', 'webp'];
 
+/** The containers a download of this kind can be written as. */
+export function containersFor(mode: DownloadMode): readonly string[] {
+  return mode === 'audio' ? AUDIO_CONTAINERS : mode === 'image' ? IMAGE_CONTAINERS : VIDEO_CONTAINERS;
+}
+
+/**
+ * A preferred container that still means something for this kind of file, or
+ * null -- "keep the source's" -- when it does not. An MP4 preference set for
+ * video, carried into an audio download, wrapped the sound in a video file
+ * and left the Format menu showing nothing it offered.
+ */
+export function fitContainer(container: string | null, mode: DownloadMode): string | null {
+  return container && containersFor(mode).includes(container) ? container : null;
+}
+
+/** The heights a medium's pictures come in, tallest first. */
+function heightsOf(metadata: MediaMetadata): number[] {
+  return [
+    ...new Set(
+      metadata.formats
+        .filter((format) => format.hasVideo && format.height != null)
+        .map((format) => format.height!),
+    ),
+  ].sort((a, b) => b - a);
+}
+
+/** The bitrates a medium's sound comes in apart from any picture, highest first. */
+function bitratesOf(metadata: MediaMetadata): number[] {
+  return [
+    ...new Set(
+      metadata.formats
+        .filter((format) => format.kind === 'audio' && format.abr != null)
+        .map((format) => Math.round(format.abr!)),
+    ),
+  ].sort((a, b) => b - a);
+}
+
+/**
+ * A quality preference brought into line with what this medium offers in this
+ * mode, so the Quality menu always opens on one of its own entries.
+ *
+ * A height is a ceiling, and the downloader already treats it as one: asked
+ * for 1080p of a video that tops out at 720p, it fetches the 720p. So the
+ * preference is moved to the tallest height at or under it -- the same file,
+ * now named in the menu -- and to the shortest there is when every height is
+ * over it. A bitrate is handled alike. A preference made for another kind of
+ * file -- a height for a song, a bitrate for a video -- means nothing here,
+ * and becomes Best.
+ */
+export function fitQuality(
+  quality: QualityPreference,
+  mode: DownloadMode,
+  metadata: MediaMetadata,
+): QualityPreference {
+  if (mode === 'image') return { type: 'best' };
+
+  if (quality.type === 'maxHeight') {
+    if (mode !== 'video') return { type: 'best' };
+    // A list offers ceilings, not the renditions of one video.
+    const heights = metadata.listing ? LIST_HEIGHTS : heightsOf(metadata);
+    if (heights.length === 0) return { type: 'best' };
+    const height = heights.find((candidate) => candidate <= quality.height) ?? heights[heights.length - 1]!;
+    return { type: 'maxHeight', height };
+  }
+
+  if (quality.type === 'audioBitrate') {
+    if (mode !== 'audio') return { type: 'best' };
+    const rates = bitratesOf(metadata);
+    if (rates.length === 0) return { type: 'best' };
+    const kbps = rates.find((candidate) => candidate <= quality.kbps) ?? rates[rates.length - 1]!;
+    return { type: 'audioBitrate', kbps };
+  }
+
+  // Auto is a video choice: the best picture that needs no merge.
+  if (quality.type === 'auto' && mode !== 'video') return { type: 'best' };
+  return quality;
+}
+
 export function containerOptions(
   mode: DownloadMode,
   ffmpegAvailable: boolean,
 ): DropdownOption<string>[] {
-  const list =
-    mode === 'audio' ? AUDIO_CONTAINERS : mode === 'image' ? IMAGE_CONTAINERS : VIDEO_CONTAINERS;
+  const list = containersFor(mode);
 
   return [
     { value: '', label: translate('settings.containerKeep') },
@@ -165,6 +252,56 @@ export function audioLanguageOptions(metadata: MediaMetadata): DropdownOption<st
   return options;
 }
 
+/** What a list is offered, since none of its videos has been read yet. */
+const LIST_SUBTITLES = ['tr', 'en', 'de', 'fr', 'es', 'it', 'pt', 'ru', 'ar', 'ja', 'ko'];
+
+/**
+ * The subtitles to pick from, starting with none. Machine captions come in
+ * every language a site can translate into, so only the two worth having are
+ * offered: the one the video speaks, which the source marks `-orig`, and the
+ * language of this app.
+ */
+export function subtitleOptions(metadata: MediaMetadata): DropdownOption<string>[] {
+  const names = displayNames();
+  const nameOf = (code: string) => {
+    let shown: string | undefined;
+    try {
+      shown = names?.of(code);
+    } catch {
+      // A code `Intl` will not take, such as `en-orig`: the language in front of it may do.
+      shown = code.includes('-') ? names?.of(code.split('-')[0]!) : undefined;
+    }
+    const text = shown ?? code;
+    return text.charAt(0).toLocaleUpperCase(getLanguage()) + text.slice(1);
+  };
+
+  const none = { value: '', label: translate('options.none') };
+  if (metadata.listing) {
+    return [none, ...LIST_SUBTITLES.map((code) => ({ value: code, label: nameOf(code) }))];
+  }
+
+  const tracks = metadata.subtitles ?? [];
+  if (tracks.length === 0) return [];
+  const worthOffering = (language: string) =>
+    language.endsWith('-orig') || language.split('-')[0] === getLanguage();
+  const byName = (a: string, b: string) => a.localeCompare(b, getLanguage());
+
+  const people = tracks
+    .filter((track) => !track.automatic)
+    .map((track) => ({ value: track.language, label: track.name ?? nameOf(track.language) }))
+    .sort((a, b) => byName(a.label, b.label));
+  const machines = tracks
+    .filter((track) => track.automatic && worthOffering(track.language))
+    .map((track) => ({
+      value: track.language,
+      label: translate('options.subtitleAuto', { name: nameOf(track.language) }),
+    }))
+    .sort((a, b) => byName(a.label, b.label));
+
+  const offered = [...people, ...machines];
+  return offered.length > 0 ? [none, ...offered] : [];
+}
+
 function displayNames(): Intl.DisplayNames | null {
   try {
     return new Intl.DisplayNames([getLanguage()], { type: 'language' });
@@ -202,8 +339,8 @@ export function videoStreamOptions(
     (format) => ({
       value: format.id,
       label: format.hasAudio
-        ? translate('options.withSound', { quality: format.qualityLabel })
-        : format.qualityLabel,
+        ? translate('options.withSound', { quality: qualityText(format.qualityLabel) })
+        : qualityText(format.qualityLabel),
       description: describeStream(format),
       meta: sizeLabel(format),
     }),
@@ -225,7 +362,7 @@ export function audioStreamOptions(
     apart.length > 0
       ? apart.map((format) => ({
           value: format.id,
-          label: format.qualityLabel,
+          label: qualityText(format.qualityLabel),
           description: describeStream(format),
           meta: sizeLabel(format),
         }))
@@ -267,7 +404,7 @@ function borrowedSoundOptions(
     pool,
     (format) => ({
       value: format.id,
-      label: translate('options.soundOf', { quality: format.qualityLabel }),
+      label: translate('options.soundOf', { quality: qualityText(format.qualityLabel) }),
       description: describeSound(format),
       meta: sizeLabel(format),
     }),

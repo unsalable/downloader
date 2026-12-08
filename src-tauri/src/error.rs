@@ -53,6 +53,17 @@ pub enum AppError {
     #[error("not found ({status})")]
     NotFound { status: u16, detail: String },
 
+    /// Held back from viewers in this country. Kept apart from `Forbidden`,
+    /// whose sentence suggests a sign-in: no session changes this answer.
+    #[error("not shown in this region: {0}")]
+    RegionBlocked(String),
+
+    /// A stream's own address, turned away with nothing from its page behind
+    /// it. Kept apart from `NotFound` because "deleted or made private" is what
+    /// happens to a post: this one usually plays on.
+    #[error("the stream refused its bare address: {0}")]
+    StreamLink(String),
+
     /// A finished file that is no longer where the app saved it. Kept apart from
     /// `Io` so the interface can say exactly that, and only that: any other
     /// refusal to open a file is not evidence that it is gone.
@@ -132,6 +143,8 @@ impl AppError {
                 ..
             } => "tiktokNotForAccount",
             Self::NotFound { .. } => "notFound",
+            Self::RegionBlocked(_) => "regionBlocked",
+            Self::StreamLink(_) => "streamLink",
             Self::FileMissing(_) => "fileMissing",
             Self::NoMatch(_) => "noMatch",
             Self::Protected(_) => "protected",
@@ -160,7 +173,7 @@ impl AppError {
             // Like a membership on the desktop: the user turns the browser's
             // TikTok session on, then presses Try again. Never once the session
             // was tried -- the queue repeats a retryable failure on its own
-            // (`queue.rs`), and each repeat would spend the account on a post
+            // (`downloader/queue.rs`), and each repeat would spend the account on a post
             // TikTok will not show it -- and never on a phone, which has no
             // session to lend.
             Self::TiktokSignIn { session_tried, .. } => !*session_tried && cfg!(windows),
@@ -207,8 +220,8 @@ impl AppError {
             ),
             "offline" => ("You're offline", "Connect to Wi-Fi or mobile data and try again."),
             "networkBlocked" => (
-                "Universal Downloader can't get online",
-                "Your phone is connected, but this app can't use the connection. Allow Universal Downloader to use Wi-Fi and mobile data in its settings, check any VPN, firewall or ad blocker, then try again.",
+                "UMD+ can't get online",
+                "Your phone is connected, but this app can't use the connection. Allow UMD+ to use Wi-Fi and mobile data in its settings, check any VPN, firewall or ad blocker, then try again.",
             ),
             "forbidden" => (
                 "We couldn't access this media",
@@ -220,7 +233,7 @@ impl AppError {
             // then served is YouTube's decision and not always a yes.
             "membershipRequired" => (
                 "This video is for channel members",
-                "YouTube only serves it to an account that holds the channel's membership. Connect your browser in Settings and Universal Downloader will offer that sign-in the next time you try this link.",
+                "YouTube only serves it to an account that holds the channel's membership. Connect your browser in Settings and UMD+ will offer that sign-in the next time you try this link.",
             ),
             // Covers audience controls, a private post and TikTok's own login
             // page alike, so it says what TikTok does rather than guessing
@@ -236,6 +249,14 @@ impl AppError {
             "notFound" => (
                 "This media no longer exists",
                 "The post may have been deleted or made private.",
+            ),
+            "regionBlocked" => (
+                "This video isn't shown in your region",
+                "The source holds it back from viewers in your country, signed in or not.",
+            ),
+            "streamLink" => (
+                "This stream link doesn't open on its own",
+                "Links like this expire quickly or only work on their own page. Play the video in your browser and send it from the extension.",
             ),
             "fileMissing" => ("File moved or deleted", "It's no longer where it was saved."),
             "noMatch" => (

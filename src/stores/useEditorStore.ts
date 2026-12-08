@@ -23,6 +23,7 @@ import type {
   MediaProbe,
   TimelineState,
 } from '@/types';
+import { isAudioContainer } from '@/types';
 
 /**
  * Everything the editor is holding.
@@ -149,14 +150,23 @@ function sameEdit(a: Edit, b: Edit): boolean {
 }
 
 function defaultOptions(probe: MediaProbe, hardware: boolean): ExportOptions {
+  if (!probe.hasVideo) return soundOptions(probe, hardware);
   // The source's own container, so the quiet path through this screen is a cut
   // and nothing else. Anything the app cannot copy into is landed in MP4 -- and
   // landing it somewhere else is already the decision to re-encode, so the mode
   // says so rather than leaving the screen to contradict itself.
   const copyable = ['mp4', 'mkv', 'webm', 'mov'].includes(probe.container);
   return {
+    ...videoOptions(hardware),
     mode: copyable ? 'lossless' : 'reencode',
     container: copyable ? probe.container : 'mp4',
+  };
+}
+
+function videoOptions(hardware: boolean): ExportOptions {
+  return {
+    mode: 'reencode',
+    container: 'mp4',
     videoCodec: 'h264',
     quality: 'balanced',
     videoBitrateKbps: null,
@@ -172,6 +182,24 @@ function defaultOptions(probe: MediaProbe, hardware: boolean): ExportOptions {
     hardware,
     soundPath: null,
     soundVolume: 1,
+    fadeInSec: 0,
+    fadeOutSec: 0,
+    normalize: false,
+  };
+}
+
+/**
+ * A file of sound alone keeps its own format where the app can write it --
+ * Ogg is written as Opus, the codec it usually carries -- and lands in MP3
+ * otherwise, the one every player opens.
+ */
+function soundOptions(probe: MediaProbe, hardware: boolean): ExportOptions {
+  const own = probe.container === 'ogg' ? 'opus' : probe.container;
+  return {
+    ...videoOptions(hardware),
+    mode: 'reencode',
+    container: isAudioContainer(own) ? own : 'mp3',
+    audioBitrateKbps: 192,
   };
 }
 
@@ -218,9 +246,8 @@ interface EditorStoreState {
   outputDir: string | null;
 
   /**
-   * Open a file. One with a picture is a clip; one with only sound, while a
-   * clip is open, is that clip's sound -- what the user meant by choosing it
-   * there. Resolves to the clip it went into, or null.
+   * Open a file as a clip, with a picture or with sound alone. Resolves to
+   * the clip it went into, or null.
    */
   open: (path: string, hardware: boolean) => Promise<string | null>;
   /** Lay a file's sound under the clip being edited. Resolves to whether it went in. */
@@ -379,6 +406,16 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
   };
 
   /**
+   * New cuts for the clip being edited, with the mode moved off lossless in
+   * the same step when a copy could no longer begin where they ask.
+   */
+  const withCuts = (edit: Edit, cuts: Cut[]): Edit => {
+    if (cuts === edit.cuts) return edit;
+    const keyframes = selectActiveClip(get())?.keyframes ?? null;
+    return { ...edit, cuts, options: exactMode(edit.options, edit.cuts, cuts, keyframes) };
+  };
+
+  /**
    * Lay a sound that has been read under the clip being edited, as one step.
    *
    * The file is allowed to the webview here, as a clip's is: the preview plays
@@ -441,20 +478,10 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       set({ opening: true, openError: null });
       try {
         const probe = await ipc.probeMedia(path);
-        // Sound on its own is not something this screen can cut: it would
-        // open as a black stage over an empty filmstrip. With a clip open it
-        // is something to put under it, which is what choosing a song there
-        // means -- by the add button, a drop, or a link. The phone's picker
-        // offers audio as well and a dropped file can be anything, so the
-        // decision is made here, once, for every way in.
-        if (!probe.hasVideo) {
-          const active = get().activeId;
-          if (probe.hasAudio && active) {
-            set({ opening: false });
-            return (await attach(path, probe)) ? active : null;
-          }
-          const why = probe.hasAudio ? 'editor.soundNeedsVideo' : 'editor.noVideo';
-          set({ opening: false, openError: ownError(translate(why)) });
+        // Sound on its own opens as a clip of its own, to be cut and finished
+        // like any other; putting one under a video is the Add sound button's.
+        if (!probe.hasVideo && !probe.hasAudio) {
+          set({ opening: false, openError: ownError(translate('editor.noVideo')) });
           return null;
         }
         // Some files carry no length at all -- anything muxed to a pipe, which
@@ -601,17 +628,9 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
     // Both of these can be refused -- a split at the edge of a piece, a delete
     // of the last one -- and a refusal has to reach `commit` as the edit it was
     // handed, or the way back fills up with steps that changed nothing.
-    split: (seconds) =>
-      commit((edit) => {
-        const cuts = splitAt(edit.cuts, seconds);
-        return cuts === edit.cuts ? edit : { ...edit, cuts };
-      }),
+    split: (seconds) => commit((edit) => withCuts(edit, splitAt(edit.cuts, seconds))),
 
-    remove: (id) =>
-      commit((edit) => {
-        const cuts = removeCut(edit.cuts, id);
-        return cuts === edit.cuts ? edit : { ...edit, cuts };
-      }),
+    remove: (id) => commit((edit) => withCuts(edit, removeCut(edit.cuts, id))),
 
     // A step of its own from the keyboard; one beat of a held drag from the
     // pointer, which the drag records as a whole when it ends.
@@ -619,10 +638,7 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       const clip = selectActiveClip(get());
       const duration = clip?.probe.durationSec ?? 0;
       commit(
-        (edit) => {
-          const cuts = moveEdge(edit.cuts, id, edge, seconds, duration);
-          return cuts === edit.cuts ? edit : { ...edit, cuts };
-        },
+        (edit) => withCuts(edit, moveEdge(edit.cuts, id, edge, seconds, duration)),
         { drag: true, held },
       );
     },
@@ -716,11 +732,19 @@ export const useEditorStore = create<EditorStoreState>((set, get) => {
       if (!clip || clip.keyframes) return;
       try {
         const keyframes = await ipc.mediaKeyframes(clip.path);
-        set((state) => ({
-          pool: state.pool.map((entry) =>
+        set((state) => {
+          // Cuts made before the keyframes were known are held to the same
+          // rule now that they are.
+          const pool = state.pool.map((entry) =>
             entry.id === clip.id ? { ...entry, keyframes } : entry,
-          ),
-        }));
+          );
+          const edit = state.edits[clip.id];
+          if (!edit) return { pool };
+          const whole = wholeFile(clip.probe.durationSec ?? 0);
+          const options = exactMode(edit.options, whole, edit.cuts, keyframes);
+          if (options === edit.options) return { pool };
+          return { pool, edits: { ...state.edits, [clip.id]: { ...edit, options } } };
+        });
       } catch {
         // A file whose keyframes cannot be read is still perfectly cuttable;
         // the interface simply cannot show where a copied cut would land, and
@@ -879,6 +903,8 @@ export type LosslessBlocker =
  * same rule.
  */
 export function losslessBlocker(options: ExportOptions, probe: MediaProbe): LosslessBlocker | null {
+  // Sound alone is always written afresh; the backend holds the same rule.
+  if (isAudioContainer(options.container) || !probe.hasVideo) return 'container';
   if (options.aspect !== 'source') return 'aspect';
   if (options.fps != null) return 'fps';
   if (options.maxHeight != null) return 'resolution';
@@ -901,4 +927,54 @@ export function losslessBlocker(options: ExportOptions, probe: MediaProbe): Loss
 export function withLegalMode(options: ExportOptions, probe: MediaProbe | null): ExportOptions {
   if (options.mode !== 'lossless' || !probe) return options;
   return losslessBlocker(options, probe) == null ? options : { ...options, mode: 'reencode' };
+}
+
+/**
+ * How far past a keyframe a cut may begin before a copy is no longer the cut
+ * that was asked for. Below this the difference is a few frames.
+ */
+export const EXACT_CUT_SEC = 0.3;
+
+/**
+ * How much earlier a copied export would begin than the furthest-off mark. A
+ * stream copy can only start on a keyframe, so each start rolls back to the
+ * one at or before it -- on a file with keyframes seconds apart, a cut inside
+ * the first group rolls all the way back to the beginning.
+ */
+export function snapDistance(cuts: Cut[], keyframes: number[] | null): number {
+  if (!keyframes || keyframes.length === 0) return 0;
+  let worst = 0;
+  let lastEnd = -1;
+  for (const cut of [...cuts].sort((a, b) => a.startSec - b.startSec)) {
+    // A piece that carries straight on from the one before is joined to it,
+    // so where it begins is not a start a copy has to find.
+    const joined = Math.abs(cut.startSec - lastEnd) <= 0.001;
+    lastEnd = cut.endSec;
+    if (joined) continue;
+    let landing = 0;
+    for (const mark of keyframes) {
+      if (mark <= cut.startSec + 0.001) landing = mark;
+      else break;
+    }
+    worst = Math.max(worst, cut.startSec - landing);
+  }
+  return worst;
+}
+
+/**
+ * The options once the cuts have moved: a lossless export whose cuts now
+ * begin noticeably off a keyframe becomes a re-encode, which cuts on the frame.
+ * Only on the change that crosses the line, so choosing lossless again after
+ * it is a choice the next nudge of a mark does not undo.
+ */
+export function exactMode(
+  options: ExportOptions,
+  before: Cut[],
+  after: Cut[],
+  keyframes: number[] | null,
+): ExportOptions {
+  if (options.mode !== 'lossless') return options;
+  if (snapDistance(after, keyframes) < EXACT_CUT_SEC) return options;
+  if (snapDistance(before, keyframes) >= EXACT_CUT_SEC) return options;
+  return { ...options, mode: 'reencode' };
 }

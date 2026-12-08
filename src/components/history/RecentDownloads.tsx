@@ -6,6 +6,7 @@ import { PlatformBadge } from '@/components/ui/PlatformBadge';
 import { Spinner } from '@/components/ui/Spinner';
 import { useThumbnail } from '@/hooks/useThumbnail';
 import { useTranslation, type TranslationKey } from '@/i18n';
+import { qualityText } from '@/lib/qualityLabel';
 import { cn } from '@/lib/cn';
 import { formatBytes, formatDate, formatDay } from '@/lib/format';
 import { IS_MOBILE } from '@/lib/platform';
@@ -45,6 +46,8 @@ interface RecentDownloadsProps {
    */
   picked?: ReadonlySet<string>;
   disabled?: boolean;
+  /** How many to show at most; the screens that work on files show more. */
+  shown?: number;
   className?: string;
 }
 
@@ -60,6 +63,7 @@ export function RecentDownloads({
   rowLabel,
   picked,
   disabled = false,
+  shown = SHOWN,
   className,
 }: RecentDownloadsProps) {
   const { t } = useTranslation();
@@ -81,14 +85,14 @@ export function RecentDownloads({
     ipc
       .listHistory(undefined, SCANNED, 0)
       .then((rows) => {
-        if (live) setEntries(recentDownloads(rows, accepts, SHOWN));
+        if (live) setEntries(recentDownloads(rows, accepts, shown));
       })
       // Nothing to offer is what an unreadable history looks like here, too.
       .catch(() => undefined);
     return () => {
       live = false;
     };
-  }, [accepts, finished, stale]);
+  }, [accepts, finished, shown, stale]);
 
   if (entries.length === 0) return null;
 
@@ -183,7 +187,7 @@ function RecentRow({
           <span>
             {IS_MOBILE ? formatDay(entry.createdAt, language) : formatDate(entry.createdAt, language)}
           </span>
-          <span>{entry.qualityLabel}</span>
+          <span>{qualityText(entry.qualityLabel)}</span>
           <span>{entry.container.toUpperCase()}</span>
           {entry.fileSize != null && <span>{formatBytes(entry.fileSize)}</span>}
         </span>

@@ -1,32 +1,39 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { Check, Clock, Download, FolderOpen, Search, Share, X } from 'lucide-react';
-import { memo, useCallback, useEffect, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/Button';
+import { Dropdown } from '@/components/ui/Dropdown';
 import { EmptyState } from '@/components/ui/EmptyState';
 import { IconButton } from '@/components/ui/IconButton';
 import { InlineNotice } from '@/components/ui/InlineNotice';
-import { ListGroup, ROW_LINE } from '@/components/ui/ListGroup';
+import { ListGroup, ListGroupLabel, ROW_LINE } from '@/components/ui/ListGroup';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { PlatformBadge } from '@/components/ui/PlatformBadge';
+import { Segmented } from '@/components/ui/Segmented';
 import { SourceLink } from '@/components/ui/SourceLink';
 import { TextInput } from '@/components/ui/TextInput';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { useFileActions } from '@/hooks/useFileActions';
 import { useMomentary } from '@/hooks/useMomentary';
 import { useThumbnail } from '@/hooks/useThumbnail';
-import { useTranslation } from '@/i18n';
-import type { TranslationKey } from '@/i18n';
+import { errorCopy, useTranslation } from '@/i18n';
 import { cn } from '@/lib/cn';
 import { PROBLEM_TEXT } from '@/lib/fileProblem';
-import { formatBytes, formatDate, formatDay } from '@/lib/format';
+import { formatBytes, formatTime } from '@/lib/format';
+import { groupByDay } from '@/lib/historyGroups';
 import { LIST_ITEM } from '@/lib/motion';
 import { IS_MOBILE } from '@/lib/platform';
+import { platformPresentation } from '@/lib/platforms';
+import { qualityText } from '@/lib/qualityLabel';
 import * as ipc from '@/services/ipc';
-import type { AppErrorInfo, HistoryEntry } from '@/types';
+import { useQueueStore } from '@/stores/useQueueStore';
+import type { AppErrorInfo, HistoryEntry, PlatformId } from '@/types';
 import { ClearHistoryModal } from './ClearHistoryModal';
 
 const PAGE_SIZE = 60;
+/** The most rows `list_history` returns at once. Keep in sync with commands.rs. */
+const MAX_ROWS = 500;
 
 /** Where a row's text starts: its padding, the 72px thumbnail, the gap. */
 const TEXT_INSET = IS_MOBILE ? 96 : 104;
@@ -78,34 +85,115 @@ async function redownload(entry: HistoryEntry): Promise<AppErrorInfo | null> {
  * title bar; a phone shows it as the second half of Downloads, under the
  * control that switches to it, so there it brings no title.
  */
-export function HistoryList({ onGoHome }: { onGoHome: () => void }) {
-  const { t } = useTranslation();
+export function HistoryList({
+  onGoHome,
+  title,
+}: {
+  onGoHome: () => void;
+  /** The desktop's title, when it is more than the word History. */
+  title?: React.ReactNode;
+}) {
 
+  const { t, language } = useTranslation();
   const [entries, setEntries] = useState<HistoryEntry[]>([]);
   const [total, setTotal] = useState(0);
+  // Whether the last page read came back full, so there may be more after it.
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [confirmClear, setConfirmClear] = useState(false);
 
   const debouncedQuery = useDebouncedValue(query, 220);
 
+  // What of the history is listed: every kind from every site, newest first,
+  // until one of the three says otherwise.
+  const [kind, setKind] = useState<'all' | 'video' | 'audio' | 'image'>('all');
+  const [platform, setPlatform] = useState<PlatformId | 'all'>('all');
+  const [order, setOrder] = useState<'newest' | 'oldest'>('newest');
+  const [platforms, setPlatforms] = useState<PlatformId[]>([]);
+  const filtered = kind !== 'all' || platform !== 'all';
+  const filter = useMemo<ipc.HistoryFilter>(
+    () => ({
+      kind: kind === 'all' ? null : kind,
+      platform: platform === 'all' ? null : platform,
+      oldestFirst: order === 'oldest',
+    }),
+    [kind, platform, order],
+  );
+  /** The search and the filter together: a change to either starts a new list. */
+  const listed = `${debouncedQuery}|${kind}|${platform}|${order}`;
+
+  // How many rows are showing, so reading the list again -- after a download
+  // finishes -- keeps the pages already opened instead of folding back to one.
+  const shownRef = useRef(0);
+  shownRef.current = entries.length;
+  const queryRef = useRef(listed);
+  // Only the latest read may land: a slower answer to an older search or
+  // filter would otherwise replace the newer one.
+  const requestRef = useRef(0);
+
   const refresh = useCallback(async () => {
+    const request = ++requestRef.current;
     setLoading(true);
+    // A new search starts from its first page; the same one keeps its length.
+    const sameQuery = queryRef.current === listed;
+    queryRef.current = listed;
+    const limit = sameQuery ? Math.min(MAX_ROWS, Math.max(PAGE_SIZE, shownRef.current)) : PAGE_SIZE;
     try {
       const [rows, count] = await Promise.all([
-        ipc.listHistory(debouncedQuery || undefined, PAGE_SIZE, 0),
+        ipc.listHistory(debouncedQuery || undefined, limit, 0, filter),
         ipc.countHistory(),
       ]);
+      if (request !== requestRef.current) return;
       setEntries(rows);
       setTotal(count);
+      // Read with the list, so a site's first download turns up among them.
+      void ipc.historyPlatforms().then(setPlatforms, () => {});
+      setHasMore(rows.length === limit);
     } finally {
-      setLoading(false);
+      if (request === requestRef.current) setLoading(false);
     }
-  }, [debouncedQuery]);
+  }, [debouncedQuery, filter, listed]);
+
+  // The history used to stop at its first sixty rows, with nothing to say
+  // there were more: older downloads could be found only by searching.
+  const loadMore = async () => {
+    if (loadingMore) return;
+    const request = ++requestRef.current;
+    setLoadingMore(true);
+    try {
+      const rows = await ipc.listHistory(debouncedQuery || undefined, PAGE_SIZE, entries.length, filter);
+      if (request !== requestRef.current) return;
+      setEntries((current) => {
+        const known = new Set(current.map((row) => row.id));
+        return [...current, ...rows.filter((row) => !known.has(row.id))];
+      });
+      setHasMore(rows.length === PAGE_SIZE);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  // Read again whenever a download finishes, so one that lands while the
+  // screen is open turns up in it. A count rather than the list, which
+  // changes several times a second while anything is downloading.
+  const finished = useQueueStore(
+    (state) => state.tasks.filter((task) => task.status === 'completed').length,
+  );
 
   useEffect(() => {
     void refresh();
-  }, [refresh]);
+  }, [refresh, finished]);
+
+  const groups = useMemo(
+    () =>
+      groupByDay(entries, (entry) => entry.createdAt, new Date(), language, {
+        today: t('history.today'),
+        yesterday: t('history.yesterday'),
+      }),
+    [entries, language, t],
+  );
 
   // Stable, so typing in the search field does not re-render every row.
   const remove = useCallback(async (id: number) => {
@@ -134,6 +222,17 @@ export function HistoryList({ onGoHome }: { onGoHome: () => void }) {
     />
   );
 
+  const historyActions = (
+    <>
+      <div className={title ? 'w-[190px]' : 'w-[240px]'}>{search}</div>
+      {total > 0 && (
+        <Button size="sm" variant="ghost" onClick={() => setConfirmClear(true)}>
+          {t('history.clearAll')}
+        </Button>
+      )}
+    </>
+  );
+
   return (
     <>
       {IS_MOBILE ? (
@@ -154,29 +253,83 @@ export function HistoryList({ onGoHome }: { onGoHome: () => void }) {
           )}
         </div>
       ) : (
-        <PageHeader
-          title={t('history.title')}
-          actions={
-            <>
-              <div className="w-[240px]">{search}</div>
-              {total > 0 && (
-                <Button size="sm" variant="ghost" onClick={() => setConfirmClear(true)}>
-                  {t('history.clearAll')}
-                </Button>
-              )}
-            </>
-          }
-        />
+        <PageHeader title={title ?? t('history.title')} actions={historyActions} />
+      )}
+
+      {/* Shown once there is a history to narrow down, and kept while a
+          filter is what emptied the list -- or there would be no way back. */}
+      {(total > 0 || filtered) && (
+        // Wrapped on a phone, the kinds shrink to their labels and the menus
+        // drift to the right edge, so there they stack at full width.
+        <div
+          className={cn(
+            'mb-4 flex gap-2',
+            IS_MOBILE ? 'flex-col gap-3' : 'flex-wrap items-center',
+          )}
+        >
+          <Segmented
+            size="sm"
+            label={t('history.kind')}
+            value={kind}
+            onChange={setKind}
+            className={IS_MOBILE ? 'w-full' : undefined}
+            options={[
+              { value: 'all', label: t('history.kindAll') },
+              { value: 'video', label: t('convert.kind.video') },
+              { value: 'audio', label: t('convert.kind.audio') },
+              { value: 'image', label: t('convert.kind.image') },
+            ]}
+          />
+          <div className={cn('flex items-center gap-2', !IS_MOBILE && 'ml-auto')}>
+            {platforms.length > 1 && (
+              <div className={IS_MOBILE ? 'min-w-0 flex-1' : 'w-[150px]'}>
+                <Dropdown
+                  label={t('history.site')}
+                  value={platform}
+                  onChange={setPlatform}
+                  options={[
+                    { value: 'all' as const, label: t('history.siteAll') },
+                    ...platforms.map((id) => ({ value: id, label: platformPresentation(id).label })),
+                  ]}
+                />
+              </div>
+            )}
+            <div className={IS_MOBILE ? 'min-w-0 flex-1' : 'w-[130px]'}>
+              <Dropdown
+                label={t('history.order')}
+                value={order}
+                onChange={setOrder}
+                options={[
+                  { value: 'newest' as const, label: t('history.newest') },
+                  { value: 'oldest' as const, label: t('history.oldest') },
+                ]}
+              />
+            </div>
+          </div>
+        </div>
       )}
 
       {isEmpty && (
         <EmptyState
-          icon={debouncedQuery ? Search : Clock}
-          title={debouncedQuery ? t('history.noResults', { query: debouncedQuery }) : t('history.emptyTitle')}
-          body={debouncedQuery ? undefined : t('history.emptyBody')}
+          icon={debouncedQuery || filtered ? Search : Clock}
+          title={
+            debouncedQuery
+              ? t('history.noResults', { query: debouncedQuery })
+              : filtered
+                ? t('history.noneOfKind')
+                : t('history.emptyTitle')
+          }
+          body={debouncedQuery || filtered ? undefined : t('history.emptyBody')}
           action={
-            debouncedQuery ? (
-              <Button variant="secondary" onClick={() => setQuery('')}>
+            debouncedQuery || filtered ? (
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setQuery('');
+                  setKind('all');
+                  setPlatform('all');
+                }}
+              >
                 {t('input.clear')}
               </Button>
             ) : (
@@ -188,14 +341,35 @@ export function HistoryList({ onGoHome }: { onGoHome: () => void }) {
         />
       )}
 
-      {entries.length > 0 && (
-        <ListGroup inset={TEXT_INSET} className="relative">
-          <AnimatePresence initial={false} mode={LEAVING}>
-            {entries.map((entry) => (
-              <HistoryRow key={entry.id} entry={entry} onRemove={remove} />
-            ))}
-          </AnimatePresence>
-        </ListGroup>
+      {/* A run of rows for each day, under the day's name. */}
+      {groups.length > 0 && (
+        <div className="flex flex-col gap-5">
+          {groups.map((group) => (
+            <section key={group.key} aria-label={group.label}>
+              <ListGroupLabel className="mb-2">{group.label}</ListGroupLabel>
+              <ListGroup inset={TEXT_INSET} className="relative">
+                <AnimatePresence initial={false} mode={LEAVING}>
+                  {group.items.map((entry) => (
+                    <HistoryRow key={entry.id} entry={entry} onRemove={remove} />
+                  ))}
+                </AnimatePresence>
+              </ListGroup>
+            </section>
+          ))}
+        </div>
+      )}
+
+      {hasMore && entries.length > 0 && (
+        <div className="mt-5 flex flex-col items-center gap-1.5">
+          <Button variant="secondary" loading={loadingMore} onClick={() => void loadMore()}>
+            {t('history.showMore')}
+          </Button>
+          {!debouncedQuery && !filtered && total > entries.length && (
+            <span className="tabular text-[12px] text-fg-faint">
+              {t('history.showing', { shown: entries.length, total })}
+            </span>
+          )}
+        </div>
       )}
 
       <ClearHistoryModal
@@ -242,11 +416,10 @@ const HistoryRow = memo(function HistoryRow({
     markRequeued();
   };
 
-  const failureTitle = failure
-    ? t(`error.${failure.code}.title` as TranslationKey) === `error.${failure.code}.title`
-      ? failure.title
-      : t(`error.${failure.code}.title` as TranslationKey)
-    : '';
+  // In the user's language, as Home and the Downloads list say it: the
+  // dictionary's pair for the code, the backend's English only as a fallback.
+  // This row used to set a translated title beside the English message.
+  const failureCopy = failure ? errorCopy(failure, IS_MOBILE) : null;
 
   // The backend said whether the file was there when the page was read. It can
   // have gone since, and pressing the row is what finds that out, so being told
@@ -259,8 +432,8 @@ const HistoryRow = memo(function HistoryRow({
       <div
         className={cn(
           'flex h-11 w-[72px] shrink-0 items-center justify-center overflow-hidden',
-          'rounded-[var(--radius-thumb)] bg-surface-sunken',
-          !exists && 'opacity-60',
+          'rounded-[var(--radius-thumb)] bg-surface-sunken ring-1 ring-inset ring-[var(--border)]',
+          !exists && 'opacity-60 grayscale',
         )}
       >
         {src ? (
@@ -282,13 +455,9 @@ const HistoryRow = memo(function HistoryRow({
           </span>
         ) : exists ? (
           <span className={LINE}>
-            {/* A phone has room for the day, not for the year and the minute. */}
-            <span>
-              {IS_MOBILE
-                ? formatDay(entry.createdAt, language)
-                : formatDate(entry.createdAt, language)}
-            </span>
-            <span>{entry.qualityLabel}</span>
+            {/* The day is the heading above, so the row gives the time of it. */}
+            <span>{formatTime(entry.createdAt, language)}</span>
+            <span>{qualityText(entry.qualityLabel)}</span>
             <span>{entry.container.toUpperCase()}</span>
             {entry.fileSize != null && <span>{formatBytes(entry.fileSize)}</span>}
           </span>
@@ -406,7 +575,7 @@ const HistoryRow = memo(function HistoryRow({
       {failure && (
         <div className="pb-2.5 pr-4" style={{ paddingLeft: TEXT_INSET }}>
           <InlineNotice tone="error">
-            {failureTitle}. {failure.message}
+            {failureCopy?.title}. {failureCopy?.message}
           </InlineNotice>
         </div>
       )}

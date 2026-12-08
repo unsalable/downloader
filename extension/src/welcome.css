@@ -1,0 +1,171 @@
+/* The tab that opens by itself. It is read once, in a hurry, by someone who did
+   not choose to be here, so it is one column, short measure, and a step at a
+   time. */
+
+body {
+  font-size: 15px;
+  line-height: 1.55;
+  padding: 0 16px 72px;
+}
+
+main {
+  max-width: 56ch;
+  margin: 0 auto;
+  /* One movement on a page that plays once: the same rise the popup and the
+     app use. */
+  animation: arrive var(--t-component) var(--ease-out) both;
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+header {
+  padding: 56px 0 0;
+}
+
+.mark {
+  display: block;
+  width: 30px;
+  height: 30px;
+  margin-bottom: 18px;
+  color: var(--accent);
+}
+
+h1 {
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+
+h2 {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+p {
+  color: var(--text-secondary);
+}
+
+.tour {
+  margin-top: 28px;
+  display: grid;
+  gap: 16px;
+}
+
+.step {
+  padding: 20px 22px;
+  border: 1px solid var(--card-edge);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+
+/* The tour shows one step at a time; `hidden` must win over the grid. */
+.step[hidden] {
+  display: none;
+}
+
+.touring .step {
+  animation: arrive var(--t-component) var(--ease-out) both;
+}
+
+.step .icon {
+  display: block;
+  width: 22px;
+  height: 22px;
+  margin-bottom: 10px;
+  color: var(--accent);
+}
+
+.step h2 {
+  font-size: 17px;
+}
+
+.step p {
+  margin-top: 6px;
+}
+
+.controls {
+  margin-top: 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.controls[hidden] {
+  display: none;
+}
+
+.progress {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+.dots {
+  display: flex;
+  gap: 4px;
+  flex: 1;
+}
+
+.dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--border);
+  transition: width var(--t-component) var(--ease-out), background var(--t-component) var(--ease-out);
+}
+
+.dots span.on {
+  width: 16px;
+  background: var(--accent);
+}
+
+.controls button {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  border: 0;
+  border-radius: 9px;
+  padding: 7px 14px;
+  cursor: pointer;
+}
+
+.controls button[hidden] {
+  display: none;
+}
+
+.controls .ghost {
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.controls .ghost:hover {
+  background: var(--surface-active);
+  color: var(--text-primary);
+}
+
+.controls .primary {
+  background: var(--accent);
+  color: #fff;
+}
+
+.controls button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 520px) {
+  header {
+    padding-top: 32px;
+  }
+
+  h1 {
+    font-size: 22px;
+  }
+}

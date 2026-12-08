@@ -119,7 +119,7 @@ fn read_frame(input: &mut impl Read) -> Frame {
     // another process and believing it would be a request to allocate four
     // gigabytes on demand.
     let length = u32::from_ne_bytes(header) as usize;
-    if length > protocol::MAX_MESSAGE_BYTES {
+    if length > protocol::MAX_REQUEST_BYTES {
         return Frame::TooLarge;
     }
 
@@ -160,7 +160,7 @@ fn handle(mut request: Request) -> Response {
     if version > protocol::WIRE_VERSION {
         return Response::err(
             ErrorCode::Version,
-            "this extension is newer than the installed app; update Universal Downloader",
+            "this extension is newer than the installed app; update UMD+",
         );
     }
 
@@ -294,9 +294,9 @@ fn accept(state: &LinkState, push: &Push, site: Site) -> Response {
         return Response::err(
             ErrorCode::Unpaired,
             if state.bound.is_some() {
-                "another browser profile is connected to Universal Downloader"
+                "another browser profile is connected to UMD+"
             } else {
-                "no browser is connected to Universal Downloader yet"
+                "no browser is connected to UMD+ yet"
             },
         );
     }
@@ -438,7 +438,7 @@ fn runtime() -> Option<&'static tokio::runtime::Runtime> {
 fn disabled() -> Response {
     Response::err(
         ErrorCode::Disabled,
-        "the browser link is turned off in Universal Downloader",
+        "the browser link is turned off in UMD+",
     )
 }
 
@@ -474,6 +474,9 @@ fn status(state: &LinkState, peer: &Peer) -> HostStatus {
         can_download: true,
         sites: Site::ALL.to_vec(),
         tiktok_session: state.session_state(Site::Tiktok),
+        reddit_session: state.session_state(Site::Reddit),
+        x_session: state.session_state(Site::X),
+        forgotten: state.forgotten.clone(),
         // Which site the bound profile last lent a sign-in for is about that
         // person's browsing, as the account hint is about their account, so
         // another profile is told only that one is held, not whose.
@@ -483,6 +486,7 @@ fn status(state: &LinkState, peer: &Peer) -> HostStatus {
             None
         },
         other_session,
+        extension_on_disk: universal_downloader_lib::extension_copy::version_on_disk(),
     }
 }
 

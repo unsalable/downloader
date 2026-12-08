@@ -13,13 +13,19 @@
 //! a few platforms, and answers "not one of mine" for everything else.
 
 pub mod anime;
+pub mod captured;
 pub mod detect;
 pub mod direct;
 pub mod engine;
 pub mod generic;
+pub mod instagram;
+pub mod page_subtitles;
 pub mod photos;
+pub mod lyrics;
 pub mod spotify;
+pub mod subsearch;
 pub mod words;
+pub mod ytmusic;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,7 +37,7 @@ use crate::model::{
     DownloadRequest, FormatKind, GalleryItem, MediaFormat, MediaKind, MediaMetadata, PlatformId, SourceContext,
 };
 use crate::settings::Settings;
-use crate::{log_debug, log_warn, tools};
+use crate::{log_debug, log_info, log_warn, tools};
 
 use direct::DirectProvider;
 use engine::EngineProvider;
@@ -109,8 +115,9 @@ impl MediaProvider for GenericProvider {
 }
 
 /// Resolution order, matching the documented provider priority:
-///   0. a service that encrypts its streams, refused at once, and a song
-///      shared from Spotify, whose recording is found elsewhere
+///   0. a service that encrypts its streams, refused at once, a song shared
+///      from Spotify, whose recording is found elsewhere, and an Instagram
+///      profile, whose engine reader is broken
 ///   1. a direct media file, which needs no extraction at all
 ///   2. a photo post the engine cannot read (X, Reddit, TikTok photo mode)
 ///   3. the engine, which covers the named platforms and many more
@@ -118,6 +125,16 @@ impl MediaProvider for GenericProvider {
 ///   5. unsupported
 pub async fn analyze(url: &str, settings: &Settings) -> AppResult<MediaMetadata> {
     analyze_with_source(url, settings, None).await
+}
+
+/// [`analyze`] for a subscription check, which only looks for what is new: an
+/// Instagram profile is read to its newest page alone, one request, rather
+/// than paged back through every six hours.
+pub async fn analyze_newest(url: &str, settings: &Settings) -> AppResult<MediaMetadata> {
+    if let Some(metadata) = instagram::analyze(url, settings, instagram::Depth::Newest).await? {
+        return Ok(metadata);
+    }
+    analyze(url, settings).await
 }
 
 /// [`analyze`], for a link the browser extension handed over with the page and
@@ -129,6 +146,34 @@ pub async fn analyze_with_source(
     settings: &Settings,
     source: Option<&SourceContext>,
 ) -> AppResult<MediaMetadata> {
+    let unwrapped = detect::unwrapped(url);
+    let url = unwrapped.as_deref().unwrap_or(url);
+    let refusal = match analyze_link(url, settings, source).await {
+        Err(AppError::Canceled) => return Err(AppError::Canceled),
+        Err(err) => err,
+        Ok(metadata) => return Ok(page_subtitles::complete(metadata, source, settings).await),
+    };
+    // A post picked from a page that cannot be read here can still be had as
+    // the file the browser was showing, asked for as the browser asked.
+    let Some((fallback, rest)) = source.and_then(|source| {
+        let fallback = source.fallback_url.as_deref().filter(|fallback| *fallback != url)?;
+        Some((fallback, SourceContext { fallback_url: None, ..source.clone() }))
+    }) else {
+        return Err(refusal);
+    };
+    log_info!("providers", "{} could not be read ({refusal}); taking the file the browser showed", url);
+    let fallback = detect::unwrapped(fallback).unwrap_or_else(|| fallback.to_string());
+    match analyze_link(&fallback, settings, Some(&rest)).await {
+        Ok(metadata) => Ok(page_subtitles::complete(metadata, Some(&rest), settings).await),
+        Err(_) => Err(refusal),
+    }
+}
+
+async fn analyze_link(
+    url: &str,
+    settings: &Settings,
+    source: Option<&SourceContext>,
+) -> AppResult<MediaMetadata> {
     let info = detect::classify(url)
         .ok_or_else(|| AppError::InvalidUrl(format!("not an http(s) address: {url}")))?;
 
@@ -136,6 +181,9 @@ pub async fn analyze_with_source(
         return Err(AppError::Protected(service.to_string()));
     }
     if let Some(metadata) = spotify::analyze(url, settings).await? {
+        return Ok(metadata);
+    }
+    if let Some(metadata) = instagram::analyze(url, settings, instagram::Depth::Full).await? {
         return Ok(metadata);
     }
 
@@ -168,6 +216,22 @@ pub async fn analyze_with_source(
         Err(err) => log_warn!("providers", "photo reader failed for {}: {err}", info.host),
     }
 
+    // The phone's engine cannot open a TikTok page (see `photos::tiktok`), so
+    // there a video post is read here first and the engine is what is left.
+    let tiktok = info.platform == PlatformId::Tiktok;
+    if tiktok && cfg!(target_os = "android") {
+        match photos::tiktok::analyze_video(url, settings).await {
+            Ok(Some(metadata)) => return Ok(metadata),
+            Ok(None) => {}
+            Err(err) => log_warn!("providers", "the TikTok page reader failed: {err}"),
+        }
+    }
+
+    // Discovery runs in the background at launch, and a link shared to the
+    // phone can start the app and be queued before it has finished.
+    if tools::engine_path().is_none() {
+        tools::discovered(settings).await;
+    }
     let engine_available = tools::engine_path().is_some();
     let mut engine_error: Option<AppError> = None;
 
@@ -184,7 +248,21 @@ pub async fn analyze_with_source(
                     }
                     engine_error = Some(AppError::Unsupported(detail));
                 }
-                Err(err) => return Err(err),
+                // Refused where the page reader may still get in: an engine
+                // without `curl_cffi`, or a session TikTok will not take.
+                Err(err) if tiktok && !cfg!(target_os = "android") => {
+                    match photos::tiktok::analyze_video(url, settings).await {
+                        Ok(Some(metadata)) => {
+                            log_info!(
+                                "providers",
+                                "the engine was refused ({err}); read the TikTok page instead"
+                            );
+                            return Ok(metadata);
+                        }
+                        _ => return Err(err),
+                    }
+                }
+                Err(err) => return Err(bare_stream_refusal(err, url, source)),
             }
         }
     } else if info.platform != PlatformId::Generic {
@@ -216,6 +294,17 @@ pub async fn analyze_with_source(
     Err(engine_error.unwrap_or_else(|| {
         AppError::Unsupported(format!("no provider could read {}", info.host))
     }))
+}
+
+/// A stream's address refused with no playlists behind it. The stream is rarely
+/// gone: the address was only ever good for the player that asked for it.
+fn bare_stream_refusal(err: AppError, url: &str, source: Option<&SourceContext>) -> AppError {
+    let refused = matches!(err, AppError::NotFound { .. } | AppError::Forbidden { .. });
+    let heard = source.is_some_and(|source| !source.playlists.is_empty());
+    if refused && !heard && detect::is_stream_address(url) {
+        return AppError::StreamLink(err.technical().unwrap_or_default());
+    }
+    err
 }
 
 /// What the engine finding nothing in a post means when the platform hides
@@ -418,7 +507,7 @@ pub fn gallery_requests(
             });
         }
     }
-    if metadata.entries.is_empty() || (metadata.entries.len() < 2 && positions.is_none()) {
+    if !metadata.listing && (metadata.entries.is_empty() || (metadata.entries.len() < 2 && positions.is_none())) {
         return Ok(vec![request.clone()]);
     }
     Ok(metadata
@@ -428,9 +517,16 @@ pub fn gallery_requests(
         .filter(|(index, _)| positions.is_none_or(|picked| picked.contains(&(*index as u32 + 1))))
         .map(|(index, entry)| {
             let mut item = request.clone();
-            item.entry = Some(index as u32 + 1);
             item.title = Some(entry.title.clone());
             item.thumbnail_url = entry.thumbnail_url.clone().or_else(|| request.thumbnail_url.clone());
+            // An item of a list has an address of its own, and goes by that: a
+            // position would name another video the day the list grew by one.
+            if metadata.listing {
+                item.url = entry.canonical_url.clone();
+                item.collection = Some(metadata.title.clone());
+                return item;
+            }
+            item.entry = Some(index as u32 + 1);
             // Streams picked by hand belong to the item they were picked on.
             if index > 0 {
                 item.video_format_id = None;
@@ -532,6 +628,10 @@ pub(crate) mod tests_support {
             tracks: Vec::new(),
             items: Vec::new(),
             music: None,
+            listing: false,
+            list_url: None,
+            subtitles: Vec::new(),
+            file_tags: Default::default(),
         }
     }
 }
@@ -539,6 +639,22 @@ pub(crate) mod tests_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_stream_address_says_so_rather_than_deleted() {
+        let gone = || AppError::NotFound { status: 404, detail: "x".into() };
+        let stream = "https://cdn.example/manifests/abc/master.txt?verify=1";
+
+        assert_eq!(bare_stream_refusal(gone(), stream, None).code(), "streamLink");
+        assert_eq!(bare_stream_refusal(gone(), "https://cdn.example/hls/a.m3u8", None).code(), "streamLink");
+        assert_eq!(bare_stream_refusal(gone(), "https://site.example/post/1", None).code(), "notFound");
+
+        let heard = SourceContext {
+            playlists: vec![crate::model::CapturedPlaylist::default()],
+            ..SourceContext::default()
+        };
+        assert_eq!(bare_stream_refusal(gone(), stream, Some(&heard)).code(), "notFound");
+    }
     use crate::model::WatermarkSupport;
 
     // The kept analyses are process-wide, so each test uses addresses of its own.
@@ -568,6 +684,10 @@ mod tests {
             tracks: Vec::new(),
             items: Vec::new(),
             music: None,
+            listing: false,
+            list_url: None,
+            subtitles: Vec::new(),
+            file_tags: Default::default(),
         }
     }
 
@@ -619,6 +739,12 @@ mod tests {
             platform: None,
             entry: None,
             audio_language: None,
+            collection: None,
+            subtitle_language: None,
+            external_subtitle: None,
+            embed_subtitles: false,
+            split_chapters: false,
+            connections: None,
             source: None,
         }
     }
@@ -698,6 +824,40 @@ mod tests {
         assert_eq!(requests[1].entry, Some(3));
         assert_eq!(requests[1].video_format_id, None);
         assert_eq!(requests[1].audio_format_id, None);
+    }
+
+    /// What the engine makes of a playlist: three links and nothing else.
+    fn listed_links() -> MediaMetadata {
+        let row = |id: &str| MediaMetadata {
+            title: format!("Video {id}"),
+            thumbnail_url: Some(format!("https://cdn.test/{id}.jpg")),
+            ..metadata(&format!("https://example.test/v/{id}"), &format!("https://example.test/v/{id}"))
+        };
+        MediaMetadata {
+            title: "My list".into(),
+            listing: true,
+            entries: vec![row("a"), row("b"), row("c")],
+            ..metadata("https://example.test/list", "https://example.test/list")
+        }
+    }
+
+    #[test]
+    fn an_item_of_a_list_is_queued_by_its_own_address_under_the_lists_name() {
+        let requests = gallery_requests(&listed_links(), &asked(), Some(&[1, 3])).unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].url, "https://example.test/v/c");
+        assert_eq!(requests[1].entry, None, "a position would go stale with the list");
+        assert_eq!(requests[1].title.as_deref(), Some("Video c"));
+        assert_eq!(requests[1].collection.as_deref(), Some("My list"));
+        assert_eq!(requests[1].thumbnail_url.as_deref(), Some("https://cdn.test/c.jpg"));
+
+        // A list of one is still a list: it is the video that downloads.
+        let one = MediaMetadata {
+            entries: listed_links().entries.into_iter().take(1).collect(),
+            ..listed_links()
+        };
+        assert_eq!(gallery_requests(&one, &asked(), None).unwrap()[0].url, "https://example.test/v/a");
+        assert!(gallery_requests(&listed_links(), &asked(), Some(&[4])).is_err());
     }
 
     #[test]

@@ -23,7 +23,9 @@ use serde::{Deserialize, Serialize};
 
 use super::protocol::Download;
 use crate::error::AppResult;
-use crate::model::{DownloadMode, DownloadRequest, SourceContext, WatermarkPreference};
+use crate::model::{
+    CapturedPlaylist, CapturedSubtitle, DownloadMode, DownloadRequest, SourceContext, WatermarkPreference,
+};
 use crate::settings::Settings;
 
 /// The argument the host starts the app with. The running copy receives it
@@ -43,6 +45,12 @@ const MAX_URL_BYTES: usize = 8192;
 const MAX_ORIGIN_BYTES: usize = 512;
 const MAX_USER_AGENT_BYTES: usize = 512;
 const MAX_TITLE_CHARS: usize = 300;
+/// Unlike everything above, a film's playlists run to megabytes.
+const MAX_PLAYLISTS: usize = 16;
+const MAX_PLAYLIST_BYTES: usize = 6 * 1024 * 1024;
+const MAX_SUBTITLES: usize = 8;
+const MAX_SUBTITLE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SUBTITLE_LABEL_CHARS: usize = 80;
 
 const KINDS: &[&str] = &["page", "stream", "video", "audio", "image"];
 
@@ -65,6 +73,12 @@ pub struct Handoff {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub thumbnail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<CapturedPlaylist>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<CapturedSubtitle>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
     /// Unix seconds, stamped by the host when it accepted the link.
     pub received_at: i64,
 }
@@ -114,6 +128,12 @@ impl Handoff {
             platform: None,
             entry: None,
             audio_language: None,
+            collection: None,
+            subtitle_language: None,
+            external_subtitle: None,
+            embed_subtitles: false,
+            split_chapters: false,
+            connections: None,
             // Present even when every part of it is empty, as it is on the
             // other side. Its presence is what marks a link as handed over,
             // and that decides how it is analysed and what it is called.
@@ -122,6 +142,9 @@ impl Handoff {
                 referer: given(&self.referer),
                 origin: given(&self.origin),
                 user_agent: given(&self.user_agent),
+                playlists: self.playlists.clone(),
+                fallback_url: given(&self.fallback),
+                subtitles: self.subtitles.clone(),
             }),
         }
     }
@@ -173,8 +196,51 @@ pub fn validate(download: &Download, received_at: i64) -> Result<Handoff, &'stat
         origin,
         user_agent,
         thumbnail,
+        playlists: usable_playlists(&download.playlists),
+        subtitles: usable_subtitles(&download.subtitles),
+        // Only ever a second chance, so one that is not a web address is
+        // dropped rather than the link refused.
+        fallback: web_address(download.fallback.as_deref()).ok().flatten(),
         received_at,
     })
+}
+
+/// A playlist that fails a check is left behind rather than the link refused:
+/// the link is still worth trying without it.
+fn usable_playlists(playlists: &[CapturedPlaylist]) -> Vec<CapturedPlaylist> {
+    playlists
+        .iter()
+        .filter(|list| list.text.len() <= MAX_PLAYLIST_BYTES)
+        .filter(|list| list.text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U"))
+        .filter(|list| matches!(web_address(Some(&list.url)), Ok(Some(_))))
+        .take(MAX_PLAYLISTS)
+        .cloned()
+        .collect()
+}
+
+/// A subtitle that fails a check is left behind, as a playlist is.
+fn usable_subtitles(subtitles: &[CapturedSubtitle]) -> Vec<CapturedSubtitle> {
+    subtitles
+        .iter()
+        .filter(|track| track.text.len() <= MAX_SUBTITLE_BYTES)
+        .filter(|track| track.text.trim_start_matches('\u{feff}').starts_with("WEBVTT"))
+        .filter(|track| matches!(web_address(Some(&track.url)), Ok(Some(_))))
+        .take(MAX_SUBTITLES)
+        .map(|track| CapturedSubtitle {
+            url: track.url.trim().to_string(),
+            text: track.text.clone(),
+            lang: track
+                .lang
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(16)
+                .collect(),
+            label: clean_title(&track.label)
+                .map(|label| label.chars().take(MAX_SUBTITLE_LABEL_CHARS).collect())
+                .unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// `%APPDATA%\UniversalDownloader\bridge\inbox`. Not created by asking: only a
@@ -368,6 +434,9 @@ mod tests {
             origin: None,
             user_agent: None,
             thumbnail: None,
+            playlists: Vec::new(),
+            subtitles: Vec::new(),
+            fallback: None,
             received_at,
         }
     }
@@ -585,8 +654,82 @@ mod tests {
             origin: Some("https://player.example.com".into()),
             user_agent: Some("Mozilla/5.0".into()),
             thumbnail: Some("https://cdn.example.com/poster.jpg".into()),
+            playlists: Vec::new(),
+            subtitles: Vec::new(),
+            fallback: None,
             received_at: 1_790_000_000,
         }
+    }
+
+    #[test]
+    fn a_fallback_that_is_not_a_web_address_is_dropped_not_refused() {
+        let kept = validate(&wire(serde_json::json!({ "fallback": "https://i.redd.it/a.gif" })), 0).unwrap();
+        assert_eq!(kept.fallback.as_deref(), Some("https://i.redd.it/a.gif"));
+        let dropped = validate(&wire(serde_json::json!({ "fallback": "blob:https://x.com/1" })), 0).unwrap();
+        assert_eq!(dropped.fallback, None);
+    }
+
+    #[test]
+    fn a_picked_file_rides_along_as_the_fallback() {
+        let handed = Handoff {
+            fallback: Some("https://packaged-media.redd.it/a.mp4?m=1".into()),
+            ..stream()
+        };
+        let source = handed.to_request(&defaults()).source.unwrap();
+        assert_eq!(source.fallback_url.as_deref(), Some("https://packaged-media.redd.it/a.mp4?m=1"));
+    }
+
+    #[test]
+    fn only_real_subtitles_come_through_cleaned_and_they_reach_the_request() {
+        let track = |url: &str, text: &str, lang: &str, label: &str| CapturedSubtitle {
+            url: url.into(),
+            text: text.into(),
+            lang: lang.into(),
+            label: label.into(),
+        };
+        let usable = usable_subtitles(&[
+            track("https://p.example/nsub.php?v=1&p=12", "\u{feff}WEBVTT\n\n00:00:00.500 --> 00:00:03.000\nMerhaba\n", "tr<x>", "Türkçe\r\n"),
+            track("file:///C:/Windows/win.ini", "WEBVTT\n", "tr", ""),
+            track("https://p.example/page", "<html>", "tr", ""),
+            track("https://p.example/big", &format!("WEBVTT\n{}", "x".repeat(MAX_SUBTITLE_BYTES)), "tr", ""),
+        ]);
+        assert_eq!(usable.len(), 1);
+        assert_eq!(usable[0].lang, "trx");
+        assert_eq!(usable[0].label, "Türkçe");
+
+        let many: Vec<_> = (0..20).map(|n| track(&format!("https://p.example/{n}"), "WEBVTT\n", "", "")).collect();
+        assert_eq!(usable_subtitles(&many).len(), MAX_SUBTITLES);
+
+        let wired = validate(
+            &wire(serde_json::json!({
+                "subtitles": [{ "url": "https://p.example/s?p=1", "text": "WEBVTT\n", "lang": "en", "label": "English" }]
+            })),
+            0,
+        )
+        .unwrap();
+        let source = wired.to_request(&defaults()).source.unwrap();
+        assert_eq!(source.subtitles.len(), 1);
+        assert_eq!(source.subtitles[0].label, "English");
+    }
+
+    #[test]
+    fn only_real_playlists_come_through_and_they_reach_the_request() {
+        let list = |url: &str, text: &str| CapturedPlaylist { url: url.to_string(), text: text.to_string() };
+        let kept = list("https://cdn.example/master.txt?verify=1", "\u{feff}#EXTM3U\n");
+        let usable = usable_playlists(&[
+            kept.clone(),
+            list("file:///C:/Windows/win.ini", "#EXTM3U\n"),
+            list("https://cdn.example/page.txt", "<html>"),
+            list("https://cdn.example/big.txt", &format!("#EXTM3U\n{}", "x".repeat(MAX_PLAYLIST_BYTES))),
+        ]);
+        assert_eq!(usable, std::slice::from_ref(&kept));
+
+        let many = vec![kept.clone(); MAX_PLAYLISTS + 3];
+        assert_eq!(usable_playlists(&many).len(), MAX_PLAYLISTS);
+
+        let handed = Handoff { playlists: usable, ..stream() };
+        let request = handed.to_request(&Settings::default());
+        assert_eq!(request.source.unwrap().playlists, [kept]);
     }
 
     #[test]

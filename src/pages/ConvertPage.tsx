@@ -12,6 +12,7 @@ import { IconButton } from '@/components/ui/IconButton';
 import { InlineNotice } from '@/components/ui/InlineNotice';
 import { ListGroup, ListGroupLabel, ROW_LINE } from '@/components/ui/ListGroup';
 import { PageHeader } from '@/components/ui/PageHeader';
+import { MediaSwitch, MediaTitle, type MediaRoute } from '@/components/layout/MediaSwitch';
 import { Segmented } from '@/components/ui/Segmented';
 import { SettingRow } from '@/components/ui/SettingRow';
 import { Spinner } from '@/components/ui/Spinner';
@@ -59,6 +60,12 @@ const KIND_LABELS: Record<ConvertKind, TranslationKey> = {
   image: 'convert.kind.image',
 };
 
+/** The sizes offered for a video: the upload limits people meet most. */
+const SIZE_LIMITS_MB = [8, 10, 25, 50, 100, 500];
+
+/** Video targets whose encoder is not given a bitrate, so no size is offered. */
+const SIZELESS_TARGETS = new Set(['webm', 'wmv', 'mpg', 'ogv']);
+
 const QUALITY_LABELS: Record<ConvertQuality, TranslationKey> = {
   original: 'convert.qualityOriginal',
   high: 'convert.qualityHigh',
@@ -87,7 +94,14 @@ const JOB_HANDLERS = {
   onRemove: (id: string) => void ipc.removeConversion(id),
 };
 
-export function ConvertPage({ settings }: { settings: Settings }) {
+export function ConvertPage({
+  settings,
+  onSwitch,
+}: {
+  settings: Settings;
+  /** Over to Edit, which shares this screen's entry; see MediaSwitch. */
+  onSwitch?: (route: MediaRoute) => void;
+}) {
   const { t } = useTranslation();
 
   const files = useConvertStore((state) => state.files);
@@ -108,6 +122,8 @@ export function ConvertPage({ settings }: { settings: Settings }) {
   const [choices, setChoices] = useState(DEFAULT_CHOICES);
   const [iconSide, setIconSide] = useState(DEFAULT_ICON_SIDE);
   const [bitrate, setBitrate] = useState<number | null>(null);
+  // The most a converted video may weigh, in megabytes; null for no limit.
+  const [sizeLimit, setSizeLimit] = useState<number | null>(null);
   const [outputDir, setOutputDir] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -236,6 +252,9 @@ export function ConvertPage({ settings }: { settings: Settings }) {
     if (typeof selected === 'string') setOutputDir(selected);
   }, [outputDir, settings.downloadDir]);
 
+  // A size is met with a bitrate, which only the H.264 targets take here.
+  const sizable = kind === 'video' && !SIZELESS_TARGETS.has(target);
+
   const startConversion = useCallback(async () => {
     setSubmitError(null);
     const pictured = kind === 'gif' || kind === 'image';
@@ -247,11 +266,12 @@ export function ConvertPage({ settings }: { settings: Settings }) {
       maxSide: target === 'ico' ? iconSide : pictured ? choice.size : null,
       fps: kind === 'video' || kind === 'gif' ? choice.fps : null,
       audioBitrateKbps: kind === 'audio' && tunable ? bitrate : null,
+      targetSizeMb: sizable ? sizeLimit : null,
     });
     // Success needs no announcement: the files leave this list and turn up as
     // rows in the one below.
     if (result.error) setSubmitError(result.error);
-  }, [bitrate, choice, iconSide, kind, outputDir, submit, target, tunable]);
+  }, [bitrate, choice, iconSide, kind, outputDir, sizable, sizeLimit, submit, target, tunable]);
 
   const installFfmpeg = useCallback(async () => {
     setInstallError(null);
@@ -261,7 +281,10 @@ export function ConvertPage({ settings }: { settings: Settings }) {
 
   return (
     <div className={cn('mx-auto w-full max-w-[760px] pb-12', IS_MOBILE ? 'px-4 pt-2' : 'px-6')}>
-      <PageHeader title={t('convert.title')} />
+      {IS_MOBILE && onSwitch && <MediaSwitch current="convert" onSwitch={onSwitch} className="mb-3" />}
+      <PageHeader
+        title={onSwitch ? <MediaTitle current="convert" onSwitch={onSwitch} /> : t('convert.title')}
+      />
 
       <AnimatePresence initial={false}>
         {ffmpeg != null && !ffmpegReady && (
@@ -272,7 +295,7 @@ export function ConvertPage({ settings }: { settings: Settings }) {
             exit="exit"
             className="overflow-hidden"
           >
-            <div className="mb-5 flex items-center gap-3 rounded-[var(--radius-card)] border border-card-edge bg-surface px-4 py-3">
+            <div className="mb-5 flex items-center gap-3 rounded-[var(--radius-card)] surface-card px-4 py-3">
               <CircleAlert size={16} aria-hidden="true" className="shrink-0 text-warning" />
               <div className="min-w-0 flex-1">
                 <p className="text-[13.5px] font-medium text-fg">{t('convert.ffmpegRequired')}</p>
@@ -304,7 +327,7 @@ export function ConvertPage({ settings }: { settings: Settings }) {
         {files.length === 0 ? (
           <div
             className={cn(
-              'flex flex-col items-center rounded-[var(--radius-card)] border border-card-edge px-6 py-9 text-center',
+              'flex flex-col items-center rounded-[var(--radius-card)] border-[1.5px] border-dashed border-[var(--border-strong)] px-6 py-9 text-center',
               DROP_TRANSITION,
               dragging ? 'bg-accent-soft ring-2 ring-accent' : 'bg-surface',
             )}
@@ -458,8 +481,31 @@ export function ConvertPage({ settings }: { settings: Settings }) {
             />
           )}
 
-          {/* A lossless picture format has no quality to choose. */}
-          {qualities.length > 0 && tunable && (
+          {sizable && (
+            <SettingRow
+              title={t('convert.sizeLimit')}
+              description={sizeLimit == null ? undefined : t('convert.sizeLimitHint')}
+              stacked={IS_MOBILE}
+              control={
+                <Dropdown
+                  className={CONTROL_WIDTH}
+                  value={sizeLimit == null ? 'none' : String(sizeLimit)}
+                  options={[
+                    { value: 'none', label: t('convert.sizeLimitNone') },
+                    ...SIZE_LIMITS_MB.map((megabytes) => ({
+                      value: String(megabytes),
+                      label: `${megabytes} MB`,
+                    })),
+                  ]}
+                  onChange={(value) => setSizeLimit(value === 'none' ? null : Number(value))}
+                />
+              }
+            />
+          )}
+
+          {/* A lossless picture format has no quality to choose; nor has a
+              video held to a size, whose size is the choice. */}
+          {qualities.length > 0 && tunable && !(sizable && sizeLimit != null) && (
             <SettingRow
               title={t('convert.quality')}
               stacked={IS_MOBILE}

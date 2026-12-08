@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.webkit.MimeTypeMap
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
@@ -41,16 +42,29 @@ class PathArgs {
 }
 
 @InvokeArg
+class PackageArgs {
+    lateinit var name: String
+}
+
+@InvokeArg
 class BackgroundWorkArgs {
     var active: Boolean = false
     var downloads: Int = 0
     var conversions: Int = 0
     var language: String = "en"
+    var percent: Int = -1
+    var hyperIsland: Boolean = false
 }
 
 @InvokeArg
 class SystemBarsArgs {
     var dark: Boolean = true
+    var color: String? = null
+}
+
+@InvokeArg
+class HapticArgs {
+    var kind: String = "tick"
 }
 
 @InvokeArg
@@ -71,17 +85,26 @@ class PickArgs {
 class BridgePlugin(private val activity: Activity) : Plugin(activity) {
     private var webView: WebView? = null
 
+    /**
+     * A link shared from another app, or a `umdplus://transfer` code opened
+     * from the camera, held until the interface asks for it.
+     */
+    @Volatile
+    private var sharedText: String? = null
+
     private var askedForNotifications = false
 
     override fun load(webView: WebView) {
         this.webView = webView
         MediaStreamClient.install(webView)
+        if ((activity as? MainActivity)?.hasUnconsumedIntent() != false) {
+            receive(activity.intent)
+        }
         requestLegacyStorage()
     }
 
     override fun onNewIntent(intent: Intent) {
-        // MainActivity has already put the text in SharedText.
-        if (SharedText.waiting) {
+        if (receive(intent)) {
             // The page asks for the text itself; this only tells it to look.
             webView?.post {
                 webView?.evaluateJavascript(
@@ -90,6 +113,22 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
                 )
             }
         }
+    }
+
+    private fun receive(intent: Intent?): Boolean {
+        if (intent == null) return false
+        // Reopened from Recents, the task's first intent comes back again.
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+        val text = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.data?.takeIf { it.scheme == "umdplus" }?.toString()
+            else -> null
+        } ?: return false
+        sharedText = text
+        // Consumed: a configuration change re-reads the same intent.
+        intent.action = null
+        (activity as? MainActivity)?.markIntentConsumed()
+        return true
     }
 
     /** Android 10 and older need the storage permission to write to Downloads. */
@@ -128,7 +167,8 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun takeSharedText(invoke: Invoke) {
         val result = JSObject()
-        SharedText.take()?.let { result.put("text", it) }
+        sharedText?.let { result.put("text", it) }
+        sharedText = null
         invoke.resolve(result)
     }
 
@@ -138,7 +178,14 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
         try {
             if (args.active) {
                 requestNotifications()
-                BackgroundWorkService.update(activity, args.downloads, args.conversions, args.language)
+                BackgroundWorkService.update(
+                    activity,
+                    args.downloads,
+                    args.conversions,
+                    args.language,
+                    args.percent,
+                    args.hyperIsland,
+                )
             } else {
                 BackgroundWorkService.stop(activity)
             }
@@ -169,13 +216,13 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
             val window = activity.window
             // The page pads itself clear of the bars, so what shows behind them
             // is the window, which has to match the page's background.
-            val background = Color.parseColor(if (args.dark) "#1C1C1E" else "#F5F5F7")
+            val fallback = if (args.dark) "#141211" else "#F7F5F2"
+            val background = try {
+                Color.parseColor(args.color ?: fallback)
+            } catch (ignored: IllegalArgumentException) {
+                Color.parseColor(fallback)
+            }
             window.decorView.setBackgroundColor(background)
-            // Android 8 and 9 draw the navigation bar over the window rather
-            // than letting it show through, in a scrim chosen by the phone's
-            // theme, which the icons below would not match. Painted the page's
-            // colour, it matches them. Android 7 cannot darken the icons, so
-            // its bar keeps the dark scrim they are drawn for.
             if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.Q) {
                 @Suppress("DEPRECATION") // from Android 15, which this never reaches
                 window.navigationBarColor = background
@@ -185,6 +232,62 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
             controller.isAppearanceLightNavigationBars = !args.dark
         }
         invoke.resolve()
+    }
+
+    @Command
+    fun haptic(invoke: Invoke) {
+        val args = invoke.parseArgs(HapticArgs::class.java)
+        val constant = when (args.kind) {
+            "confirm" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.VIRTUAL_KEY
+            }
+            "click" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                HapticFeedbackConstants.CONTEXT_CLICK
+            } else {
+                HapticFeedbackConstants.VIRTUAL_KEY
+            }
+            else -> HapticFeedbackConstants.CLOCK_TICK
+        }
+        webView?.post { webView?.performHapticFeedback(constant) }
+        invoke.resolve()
+    }
+
+    @Command
+    fun deviceUiHint(invoke: Invoke) {
+        val miOs = systemProperty("ro.mi.os.version.name")
+        val miui = systemProperty("ro.miui.ui.version.name")
+        val oneUi = systemProperty("ro.build.version.oneui")
+        val maker = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
+
+        var recommended: String? = null
+        var osName: String? = null
+
+        if (miOs.isNotEmpty()) {
+            recommended = "hyperOs"
+            osName = "HyperOS"
+        } else if (miui.isNotEmpty() || maker.contains("xiaomi") || maker.contains("redmi") || maker.contains("poco")) {
+            recommended = "hyperOs"
+            osName = if (miui.isNotEmpty()) "HyperOS" else "Xiaomi"
+        } else if (oneUi.isNotEmpty() || maker.contains("samsung")) {
+            recommended = "oneUi"
+            osName = "One UI"
+        }
+
+        val result = JSObject()
+        recommended?.let { result.put("recommended", it) }
+        osName?.let { result.put("osName", it) }
+        result.put("supportsBlur", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+        invoke.resolve(result)
+    }
+
+    private fun systemProperty(key: String): String = try {
+        val props = Class.forName("android.os.SystemProperties")
+        val get = props.getMethod("get", String::class.java, String::class.java)
+        (get.invoke(null, key, "") as? String)?.trim().orEmpty()
+    } catch (ignored: Exception) {
+        ""
     }
 
     /**
@@ -323,6 +426,8 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
         result.put("vpn", vpn)
         result.put("validated", capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
         result.put("dataSaver", manager.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED)
+        // Wi-Fi as a rule, and a mobile plan the carrier does not count.
+        result.put("unmetered", capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val link = network?.let { manager.getLinkProperties(it) }
             val privateDns = link?.privateDnsServerName ?: if (link?.isPrivateDnsActive == true) "automatic" else null
@@ -355,6 +460,58 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (ex: Exception) {
             invoke.reject(ex.message ?: "the Downloads folder could not be opened")
         }
+    }
+
+    /** Which package this copy is, and which of the app's other two is installed. */
+    @Command
+    fun packageStatus(invoke: Invoke) {
+        val installed = JSArray()
+        MOVE_PACKAGES.filter { it != activity.packageName && isInstalled(it) }.forEach { installed.put(it) }
+        val result = JSObject()
+        result.put("package", activity.packageName)
+        result.put("installed", installed)
+        invoke.resolve(result)
+    }
+
+    @Command
+    fun openPackage(invoke: Invoke) {
+        val args = invoke.parseArgs(PackageArgs::class.java)
+        val launch = args.name.takeIf { it in MOVE_PACKAGES }
+            ?.let { activity.packageManager.getLaunchIntentForPackage(it) }
+        if (launch == null) {
+            invoke.reject("that app is not installed")
+            return
+        }
+        activity.startActivity(launch)
+        invoke.resolve()
+    }
+
+    /** Android asks the user itself; nothing is removed without their yes. */
+    @Command
+    fun uninstallPackage(invoke: Invoke) {
+        val args = invoke.parseArgs(PackageArgs::class.java)
+        if (args.name !in MOVE_PACKAGES) {
+            invoke.reject("not one of this app's packages")
+            return
+        }
+        try {
+            activity.startActivity(Intent(Intent.ACTION_DELETE, Uri.parse("package:${args.name}")))
+            invoke.resolve()
+        } catch (ex: ActivityNotFoundException) {
+            invoke.reject(ex.message ?: "the app could not be removed")
+        }
+    }
+
+    private fun isInstalled(name: String): Boolean = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            activity.packageManager.getPackageInfo(name, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            @Suppress("DEPRECATION")
+            activity.packageManager.getPackageInfo(name, 0)
+        }
+        true
+    } catch (ex: PackageManager.NameNotFoundException) {
+        false
     }
 
     /**
@@ -501,5 +658,11 @@ class BridgePlugin(private val activity: Activity) : Plugin(activity) {
 
         /** Matched by `android.rs`, which reports it as a file that is gone. */
         private const val FILE_MISSING = "FILE_MISSING"
+
+        /**
+         * The package the app was first published under, and the one it moved
+         * to; the same code runs under either (see `packageMove.ts`).
+         */
+        private val MOVE_PACKAGES = listOf("io.universaldownloader.app", "app.umdplus")
     }
 }

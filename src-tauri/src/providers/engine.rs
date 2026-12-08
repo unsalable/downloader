@@ -22,13 +22,18 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::model::{
-    FormatKind, MediaFormat, MediaKind, MediaMetadata, PlatformId, SourceContext, WatermarkSupport,
+    Chapter, FileTags, FormatKind, MediaFormat, MediaKind, MediaMetadata, PlatformId, SourceContext, SubtitleTrack,
+    TrackSummary, WatermarkSupport,
 };
-use crate::providers::{self, detect};
+use crate::providers::{self, captured, detect};
 use crate::settings::Settings;
 use crate::{bridge, log_debug, logging, net, paths, process, tools};
 
 pub const PROVIDER_ID: &str = "engine";
+
+/// The most of a playlist or channel that is listed. Past this the list is no
+/// longer something a person picks from.
+const LIST_LIMIT: u32 = 1000;
 
 pub struct EngineProvider;
 
@@ -43,7 +48,22 @@ impl EngineProvider {
         detect::classify(url).is_some()
     }
 
+    /// A channel's front page lists its tabs, not its videos, so its first tab
+    /// is read instead: the videos, where the channel has any.
     pub async fn analyze(
+        &self,
+        url: &str,
+        settings: &Settings,
+        source: Option<&SourceContext>,
+    ) -> AppResult<MediaMetadata> {
+        let metadata = self.read(url, settings, source).await?;
+        match metadata.list_url.as_deref().filter(|_| metadata.listing) {
+            Some(tab) => self.read(tab, settings, source).await,
+            None => Ok(metadata),
+        }
+    }
+
+    async fn read(
         &self,
         url: &str,
         settings: &Settings,
@@ -64,7 +84,20 @@ impl EngineProvider {
         ));
         args.push("--ignore-no-formats-error".into());
         args.push("--no-playlist".into());
+        // Without this every video of a list is read in full before anything
+        // is shown, which on a channel is many minutes. It changes nothing for
+        // one video, or for a post that carries its items whole.
+        args.push("--flat-playlist".into());
+        args.push("--playlist-items".into());
+        args.push(format!("1:{LIST_LIMIT}"));
         args.push("-J".into());
+        let captured = source
+            .map(|source| captured::prepare(url, source))
+            .transpose()?
+            .flatten();
+        if let Some(file) = &captured {
+            args.extend(file.args());
+        }
 
         // The first look at any link is taken with no YouTube or TikTok session
         // behind it, which is why the overwhelming majority of downloads --
@@ -75,16 +108,24 @@ impl EngineProvider {
         // page a handed-over link came from, which is why `source` matters
         // here. No refusal from such a site names a sign-in plainly enough to
         // wait for one, and the extension sent that jar for this very link.
-        let other = bridge::other_lease(
+        // TikTok, Reddit and X take their own session from the first look
+        // when the browser lends one, and so does YouTube with the "use the
+        // session first" setting on (`bridge::first_lease`).
+        let other = bridge::first_lease(
             settings,
             url,
             source.and_then(|source| source.page_url.as_deref()),
         );
+        let own_session = other.as_ref().is_some_and(bridge::CookieLease::is_own_site);
         let other_jar = other
             .as_ref()
             .map(|lease| lease.path().to_string_lossy().into_owned());
         let output = run_engine(&engine, &args, url, other_jar.as_deref()).await?;
         let mut result = interpret(&output, url);
+        // A wall that stands with the account behind it is that account's.
+        if own_session {
+            result = result.map_err(AppError::after_session);
+        }
         if let Some(lease) = &other {
             // A run that used it and was refused is not repeated with it: the
             // engine tries once, and the queue's own repeats of this download
@@ -95,7 +136,18 @@ impl EngineProvider {
             }
         }
 
-        if let Err(refusal) = &result {
+        // The site's own session refused is not the end of it: a session the
+        // site has stopped honouring, or one it serves a post differently to,
+        // still leaves the post as anyone sees it. Asked once more with none;
+        // what the session run said stands if that fails too.
+        if own_session && matches!(&result, Err(err) if !matches!(err, AppError::Canceled)) {
+            let plain = run_engine(&engine, &args, url, None).await?;
+            if let Ok(found) = interpret(&plain, url) {
+                result = Ok(found);
+            }
+        }
+
+        if let (false, Err(refusal)) = (own_session, &result) {
             if let Some(session) = session_for(refusal, url, settings) {
                 let jar = session.path().to_string_lossy().into_owned();
                 let retried = run_engine(&engine, &args, url, Some(jar.as_str())).await?;
@@ -267,6 +319,8 @@ fn worth_a_session(err: &AppError, site: bridge::Site) -> bool {
                 ..
             }
         ),
+        // Lent on the first run when there is one (`bridge::first_lease`).
+        bridge::Site::Reddit | bridge::Site::X => false,
         // Lent on the first run or not at all (`bridge::other_lease`); no
         // refusal is a reason to try it a second time.
         bridge::Site::Other => false,
@@ -468,6 +522,21 @@ pub fn classify_engine_error(stderr: &str) -> AppError {
         return AppError::Protected(UNNAMED_SITE.to_string());
     }
 
+    // Ahead of the not-found words: TikTok's region refusal arrives as "Video
+    // not available, status code 10231", its page naming it
+    // `cross_border_violation`.
+    if has(&[
+        "status code 10231",
+        "cross_border",
+        "not available in your country",
+        "not available in your region",
+        "not made this video available in your country",
+        "geo restricted",
+        "geo-restricted",
+    ]) {
+        return AppError::RegionBlocked(first_error_line(stderr));
+    }
+
     if has(&[
         "http error 404",
         "http error 410",
@@ -595,7 +664,7 @@ const TIKTOK_SIGN_IN_WALLS: &[&str] = &[
 
 /// What a protection the engine reported is reported against until the caller,
 /// which knows the address, names the site.
-const UNNAMED_SITE: &str = "this site";
+pub(super) const UNNAMED_SITE: &str = "this site";
 
 /// Put the site's name on a protection the engine reported without one. Its
 /// own words never say which site it was reading.
@@ -681,7 +750,27 @@ fn first_error_line(stderr: &str) -> String {
 /// be downloaded, which is also the number the interface shows.
 pub fn parse_result(root: &Value, requested_url: &str) -> AppResult<MediaMetadata> {
     if root.get("_type").and_then(Value::as_str) != Some("playlist") {
-        return parse_metadata(root, requested_url);
+        let mut metadata = parse_metadata(root, requested_url)?;
+        metadata.list_url = detect::list_of(requested_url);
+        return Ok(metadata);
+    }
+
+    let entries = root.get("entries").and_then(Value::as_array);
+    let linked = |types: &[&str]| {
+        entries.into_iter().flatten().find(|entry| {
+            entry.get("_type").and_then(Value::as_str).is_some_and(|kind| types.contains(&kind))
+        })
+    };
+    // A list of lists: reading its first tab is the caller's.
+    if let Some(tab) = linked(&["playlist"]).and_then(|tab| tab.get("webpage_url")).and_then(Value::as_str) {
+        return Ok(MediaMetadata {
+            listing: true,
+            list_url: Some(tab.to_string()),
+            ..listed(requested_url, requested_url)
+        });
+    }
+    if linked(&["url", "url_transparent"]).is_some() {
+        return parse_listing(root, requested_url);
     }
 
     let mut items = Vec::new();
@@ -717,6 +806,112 @@ pub fn parse_result(root: &Value, requested_url: &str) -> AppResult<MediaMetadat
         }
     }
     Ok(post)
+}
+
+/// A playlist or channel as the flat listing gives it: links, each with what
+/// the listing happens to say of it. Each is read when its own download starts.
+fn parse_listing(root: &Value, requested_url: &str) -> AppResult<MediaMetadata> {
+    let entries = root.get("entries").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    let rows: Vec<MediaMetadata> = entries.iter().filter_map(|entry| listed_row(entry, requested_url)).collect();
+    if rows.is_empty() {
+        return Err(AppError::Unsupported("the source returned no media".into()));
+    }
+    // The source's own count takes in videos gone private, so it only says
+    // more than the rows do where the list really was cut short.
+    let stated = root.get("playlist_count").and_then(Value::as_u64).map(|count| count as u32);
+    let entry_count = stated.filter(|_| entries.len() >= LIST_LIMIT as usize).unwrap_or(rows.len() as u32);
+
+    let text = |key: &str| root.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+    let tracks = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| TrackSummary {
+            position: index as u32 + 1,
+            title: row.title.clone(),
+            artists: row.creator.clone().unwrap_or_default(),
+            duration_sec: row.duration_sec,
+            url: Some(row.canonical_url.clone()),
+        })
+        .collect();
+
+    let canonical = text("webpage_url").unwrap_or(requested_url);
+    Ok(MediaMetadata {
+        media_kind: MediaKind::Gallery,
+        title: text("title").unwrap_or("Untitled").to_string(),
+        creator: ["uploader", "channel"].iter().find_map(|key| text(key)).map(str::to_string),
+        thumbnail_url: pick_thumbnail(root).or_else(|| rows.iter().find_map(|row| row.thumbnail_url.clone())),
+        entry_count: Some(entry_count),
+        listing: true,
+        tracks,
+        entries: rows,
+        ..listed(requested_url, canonical)
+    })
+}
+
+/// One row of a listing, or `None` for a video gone private or deleted, which
+/// a listing shows with no title and an address that is only an id. Some
+/// sources give no titles at all, and there the address is a readable name.
+fn listed_row(entry: &Value, requested_url: &str) -> Option<MediaMetadata> {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty());
+    let link = text("url").filter(|url| url.starts_with("http")).or_else(|| text("webpage_url"))?;
+    let title = text("title")
+        .filter(|title| !matches!(*title, "[Private video]" | "[Deleted video]"))
+        .map(str::to_string)
+        .or_else(|| title_in_address(link))?;
+    Some(MediaMetadata {
+        title,
+        creator: ["channel", "uploader"].iter().find_map(|key| text(key)).map(str::to_string),
+        thumbnail_url: pick_thumbnail(entry),
+        duration_sec: entry.get("duration").and_then(Value::as_f64),
+        media_kind: MediaKind::Video,
+        ..listed(requested_url, link)
+    })
+}
+
+/// `/forss/city-ports` as "city ports". An address that keeps its id in the
+/// query says nothing a person could read.
+fn title_in_address(link: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(link).ok()?;
+    if parsed.query().is_some() {
+        return None;
+    }
+    let slug = parsed.path_segments()?.rev().find(|segment| !segment.is_empty())?;
+    Some(slug.replace(['-', '_'], " "))
+}
+
+/// Metadata with no streams, which is all a list and its rows are.
+fn listed(requested_url: &str, canonical_url: &str) -> MediaMetadata {
+    let platform = detect::detect_platform(requested_url);
+    MediaMetadata {
+        url: canonical_url.to_string(),
+        canonical_url: canonical_url.to_string(),
+        platform,
+        platform_label: platform.label().to_string(),
+        provider_id: PROVIDER_ID.to_string(),
+        media_kind: MediaKind::Gallery,
+        title: String::new(),
+        creator: None,
+        description: None,
+        thumbnail_url: None,
+        duration_sec: None,
+        view_count: None,
+        like_count: None,
+        upload_date: None,
+        is_live: false,
+        formats: Vec::new(),
+        entry_count: None,
+        watermark_support: WatermarkSupport::NotApplicable,
+        range_fetchable: false,
+        warnings: Vec::new(),
+        entries: Vec::new(),
+        tracks: Vec::new(),
+        items: Vec::new(),
+        music: None,
+        listing: false,
+        list_url: None,
+        subtitles: Vec::new(),
+        file_tags: Default::default(),
+    }
 }
 
 pub fn parse_metadata(node: &Value, requested_url: &str) -> AppResult<MediaMetadata> {
@@ -840,7 +1035,77 @@ pub fn parse_metadata(node: &Value, requested_url: &str) -> AppResult<MediaMetad
         tracks: Vec::new(),
         items: Vec::new(),
         music: None,
+        listing: false,
+        list_url: None,
+        subtitles: parse_subtitles(node),
+        file_tags: parse_file_tags(node),
     })
+}
+
+/// What the engine says of a recording beyond its title. Only music sources
+/// fill the first three, and only some videos have chapters.
+fn parse_file_tags(node: &Value) -> FileTags {
+    let text = |key: &str| {
+        node.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    };
+    let artists = node
+        .get("artists")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+        .filter(|names| !names.is_empty());
+
+    FileTags {
+        artist: artists.or_else(|| text("artist")),
+        album: text("album"),
+        track: text("track"),
+        chapters: node
+            .get("chapters")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|chapter| {
+                let start_sec = chapter.get("start_time").and_then(Value::as_f64)?;
+                let end_sec = chapter.get("end_time").and_then(Value::as_f64)?;
+                let title = chapter.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
+                (end_sec > start_sec).then_some(Chapter { start_sec, end_sec, title })
+            })
+            .collect(),
+    }
+}
+
+/// The subtitles a video offers, people's ahead of machines'. Where both exist
+/// for a language the engine fetches the person's, so the machine's is no
+/// choice at all. Live chat comes as a "language" of its own.
+fn parse_subtitles(node: &Value) -> Vec<SubtitleTrack> {
+    let languages = |key: &str| {
+        let mut found = Vec::new();
+        for (language, tracks) in node.get(key).and_then(Value::as_object).into_iter().flatten() {
+            let Some(tracks) = tracks.as_array().filter(|tracks| !tracks.is_empty()) else {
+                continue;
+            };
+            let code = !language.is_empty()
+                && language.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+            if code && language != "live_chat" {
+                let name = tracks.iter().find_map(|track| track.get("name")?.as_str());
+                found.push((language.clone(), name.map(str::to_string)));
+            }
+        }
+        found
+    };
+
+    let mut subtitles: Vec<SubtitleTrack> = languages("subtitles")
+        .into_iter()
+        .map(|(language, name)| SubtitleTrack { language, name, automatic: false, url: None })
+        .collect();
+    for (language, name) in languages("automatic_captions") {
+        if !subtitles.iter().any(|track| track.language == language) {
+            subtitles.push(SubtitleTrack { language, name, automatic: true, url: None });
+        }
+    }
+    subtitles
 }
 
 /// The first line of a post's caption, for when it has no title of its own.
@@ -1446,7 +1711,6 @@ mod tests {
             "ERROR: Login required",
             "ERROR: HTTP Error 401: Unauthorized",
             "ERROR: HTTP Error 429: Too Many Requests",
-            "ERROR: This video is not available in your country",
         ];
         for message in messages {
             assert_eq!(
@@ -1454,6 +1718,20 @@ mod tests {
                 "forbidden",
                 "misclassified: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn a_region_refusal_is_told_apart_from_a_sign_in_wall() {
+        let messages = [
+            "ERROR: This video is not available in your country",
+            "ERROR: [TikTok] 7690222358904196374: Video not available, status code 10231; please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the appropriate issue template. Confirm you are on the latest version using  yt-dlp -U",
+            "ERROR: [youtube] AbCdEf12345: The uploader has not made this video available in your country",
+        ];
+        for message in messages {
+            let err = classify_engine_error(message);
+            assert_eq!(err.code(), "regionBlocked", "misclassified: {message}");
+            assert!(!err.retryable(), "no retry changes a region refusal");
         }
     }
 
@@ -1977,6 +2255,183 @@ mod tests {
             .any(|(name, value)| name == "Referer" && value == "https://www.instagram.com/"));
     }
 
+    /// A playlist as the flat listing prints it, removed video included.
+    fn flat_playlist() -> Value {
+        serde_json::json!({
+            "_type": "playlist",
+            "id": "PLBCF2DAC6FFB574DE",
+            "title": "Google Search Stories",
+            "channel": "Google Search Stories",
+            "uploader": "Google Search Stories",
+            "playlist_count": 13,
+            "webpage_url": "https://www.youtube.com/playlist?list=PLBCF2DAC6FFB574DE",
+            "entries": [
+                { "_type": "url", "ie_key": "Youtube", "id": "GvgqDSnpRQM",
+                  "url": "https://www.youtube.com/watch?v=GvgqDSnpRQM",
+                  "title": "Andrew Willis, Skatepark Engineer", "duration": 90,
+                  "channel": "Google Search Stories",
+                  "thumbnails": [{ "url": "https://i.ytimg.com/vi/GvgqDSnpRQM/hq720.jpg", "width": 720 }] },
+                { "_type": "url", "ie_key": "Youtube", "id": "fIc_VEQ7Vo0",
+                  "url": "https://www.youtube.com/watch?v=fIc_VEQ7Vo0", "title": null, "duration": null },
+                { "_type": "url", "ie_key": "Youtube", "id": "V4DDt30Aat4",
+                  "url": "https://www.youtube.com/watch?v=V4DDt30Aat4",
+                  "title": "Mark Lesek: A New/Old Prosthetic", "duration": 159 },
+                { "_type": "url", "ie_key": "Youtube", "id": "x1", "title": "[Private video]",
+                  "url": "https://www.youtube.com/watch?v=x1" },
+            ],
+        })
+    }
+
+    #[test]
+    fn a_playlist_is_listed_as_links_and_read_no_further() {
+        let list = parse_result(&flat_playlist(), "https://www.youtube.com/playlist?list=PLBCF2DAC6FFB574DE").unwrap();
+        assert!(list.listing);
+        assert!(list.formats.is_empty());
+        assert_eq!(list.title, "Google Search Stories");
+        assert_eq!(list.media_kind, MediaKind::Gallery);
+        assert_eq!(list.entry_count, Some(2), "what can be had, not what the source counts");
+        assert_eq!(list.thumbnail_url.as_deref(), Some("https://i.ytimg.com/vi/GvgqDSnpRQM/hq720.jpg"));
+
+        // The two the listing cannot name are gone, and the numbering closes up.
+        let rows: Vec<_> = list.tracks.iter().map(|row| (row.position, row.title.as_str())).collect();
+        assert_eq!(rows, [(1, "Andrew Willis, Skatepark Engineer"), (2, "Mark Lesek: A New/Old Prosthetic")]);
+        assert_eq!(list.tracks[0].artists, "Google Search Stories");
+        assert_eq!(list.tracks[0].duration_sec, Some(90.0));
+        assert_eq!(list.entries[1].canonical_url, "https://www.youtube.com/watch?v=V4DDt30Aat4");
+        assert!(list.items.is_empty());
+    }
+
+    #[test]
+    fn a_listing_with_no_titles_names_its_rows_from_their_addresses() {
+        let set = serde_json::json!({
+            "_type": "playlist",
+            "title": "Soulhack",
+            "uploader": "Forss",
+            "entries": [
+                { "_type": "url_transparent", "ie_key": "Soundcloud", "id": "290",
+                  "url": "https://soundcloud.com/forss/city-ports" },
+            ],
+        });
+        let list = parse_result(&set, "https://soundcloud.com/forss/sets/soulhack").unwrap();
+        assert_eq!(list.tracks[0].title, "city ports");
+        assert_eq!(list.creator.as_deref(), Some("Forss"));
+        assert_eq!(list.canonical_url, "https://soundcloud.com/forss/sets/soulhack");
+        assert_eq!(list.entry_count, Some(1));
+    }
+
+    #[test]
+    fn a_list_longer_than_the_limit_says_how_long_it_really_is() {
+        let rows: Vec<Value> = (0..LIST_LIMIT)
+            .map(|index| serde_json::json!({
+                "_type": "url", "title": format!("Video {index}"),
+                "url": format!("https://www.youtube.com/watch?v={index}"),
+            }))
+            .collect();
+        let channel = serde_json::json!({ "_type": "playlist", "title": "Big", "playlist_count": 4200, "entries": rows });
+        let list = parse_result(&channel, "https://www.youtube.com/@big/videos").unwrap();
+        assert_eq!(list.tracks.len(), LIST_LIMIT as usize);
+        assert_eq!(list.entry_count, Some(4200));
+    }
+
+    #[test]
+    fn a_list_with_nothing_left_to_list_says_so() {
+        let empty = serde_json::json!({
+            "_type": "playlist",
+            "entries": [{ "_type": "url", "url": "https://www.youtube.com/watch?v=gone", "title": null }],
+        });
+        let err = parse_result(&empty, "https://www.youtube.com/playlist?list=PLx").unwrap_err();
+        assert_eq!(err.code(), "unsupported");
+    }
+
+    #[test]
+    fn a_channel_front_page_points_at_its_first_tab() {
+        let channel = serde_json::json!({
+            "_type": "playlist",
+            "title": "YouTube",
+            "entries": [
+                { "_type": "playlist", "title": "YouTube - Videos", "webpage_url": "https://www.youtube.com/@YouTube/videos" },
+                { "_type": "playlist", "title": "YouTube - Shorts", "webpage_url": "https://www.youtube.com/@YouTube/shorts" },
+            ],
+        });
+        let found = parse_result(&channel, "https://www.youtube.com/@YouTube").unwrap();
+        assert!(found.listing);
+        assert!(found.tracks.is_empty());
+        assert_eq!(found.list_url.as_deref(), Some("https://www.youtube.com/@YouTube/videos"));
+    }
+
+    #[test]
+    fn a_video_keeps_the_list_its_link_names_and_a_post_stays_a_gallery() {
+        let video = serde_json::json!({
+            "title": "One video",
+            "formats": [{ "format_id": "18", "url": "https://cdn.test/v.mp4", "ext": "mp4",
+                          "vcodec": "avc1", "acodec": "mp4a", "height": 360 }],
+        });
+        let one = parse_result(&video, "https://www.youtube.com/watch?v=a&list=PLabc").unwrap();
+        assert!(!one.listing);
+        assert_eq!(one.list_url.as_deref(), Some("https://www.youtube.com/playlist?list=PLabc"));
+
+        // Items that arrive whole are no listing, flat or not.
+        let post = parse_result(&carousel(), "https://www.instagram.com/p/DQ3zR6-DPGm/").unwrap();
+        assert!(!post.listing);
+        assert_eq!(post.items.len(), 3);
+    }
+
+    #[test]
+    fn subtitles_are_listed_with_a_persons_ahead_of_a_machines() {
+        let video = serde_json::json!({
+            "title": "One video",
+            "formats": [{ "format_id": "18", "url": "https://cdn.test/v.mp4", "ext": "mp4",
+                          "vcodec": "avc1", "acodec": "mp4a", "height": 360 }],
+            "subtitles": {
+                "tr": [{ "ext": "vtt", "url": "https://cdn.test/tr.vtt", "name": "Türkçe" }],
+                "live_chat": [{ "ext": "json", "url": "https://cdn.test/chat" }],
+                "de": [],
+            },
+            "automatic_captions": {
+                "tr": [{ "ext": "vtt", "url": "https://cdn.test/a-tr.vtt" }],
+                "en-orig": [{ "ext": "vtt", "url": "https://cdn.test/a-en.vtt", "name": "English (Original)" }],
+                "a,b": [{ "ext": "vtt", "url": "https://cdn.test/odd.vtt" }],
+            },
+        });
+        let meta = parse_result(&video, "https://www.youtube.com/watch?v=a").unwrap();
+        assert_eq!(
+            meta.subtitles,
+            vec![
+                SubtitleTrack { language: "tr".into(), name: Some("Türkçe".into()), automatic: false, url: None },
+                SubtitleTrack { language: "en-orig".into(), name: Some("English (Original)".into()), automatic: true, url: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_recordings_credits_and_chapters_are_kept_for_the_file() {
+        let video = serde_json::json!({
+            "title": "Song (Official Video)",
+            "track": "Song",
+            "artists": ["One", "Two"],
+            "artist": "ignored",
+            "album": "Album",
+            "formats": [{ "format_id": "18", "url": "https://cdn.test/v.mp4", "ext": "mp4",
+                          "vcodec": "avc1", "acodec": "mp4a", "height": 360 }],
+            "chapters": [
+                { "start_time": 0, "end_time": 5, "title": "Intro" },
+                { "start_time": 5, "end_time": 5, "title": "Nothing" },
+                { "start_time": 5, "end_time": 17.5, "title": "The cool thing" },
+            ],
+        });
+        let tags = parse_result(&video, "https://www.youtube.com/watch?v=a").unwrap().file_tags;
+        assert_eq!(tags.artist.as_deref(), Some("One, Two"));
+        assert_eq!(tags.album.as_deref(), Some("Album"));
+        assert_eq!(tags.track.as_deref(), Some("Song"));
+        assert_eq!(
+            tags.chapters,
+            vec![
+                Chapter { start_sec: 0.0, end_sec: 5.0, title: "Intro".into() },
+                Chapter { start_sec: 5.0, end_sec: 17.5, title: "The cool thing".into() },
+            ]
+        );
+    }
+
     /// A carousel as the engine prints it: a photo, a video, a photo.
     fn carousel() -> Value {
         let video = serde_json::json!({
@@ -2212,14 +2667,28 @@ mod tests {
         ] {
             assert_eq!(Site::for_url(tiktok), Some(Site::Tiktok), "{tiktok}");
         }
+        for reddit in ["https://www.reddit.com/r/a/comments/1/x/", "https://old.reddit.com/r/a/", "https://redd.it/abc"] {
+            assert_eq!(Site::for_url(reddit), Some(Site::Reddit), "{reddit}");
+        }
+        for x in ["https://x.com/a/status/1", "https://twitter.com/a/status/1", "https://mobile.twitter.com/a/status/1"] {
+            assert_eq!(Site::for_url(x), Some(Site::X), "{x}");
+        }
         for neither in [
             "https://tiktok.com.example.test/@a/video/1",
             "https://nottiktok.com/@a/video/1",
             "https://www.instagram.com/p/x/",
             "https://youtube.com.example.test/watch?v=a",
+            "https://notreddit.com/r/a/",
+            "https://box.com/a",
+            "https://twitter.com.example.test/a",
         ] {
             assert_eq!(Site::for_url(neither), None, "{neither}");
         }
+
+        // TikTok, Reddit and X lend theirs from the first attempt; YouTube
+        // keeps its own for the walls that ask for it.
+        assert!(Site::Tiktok.lent_first() && Site::Reddit.lent_first() && Site::X.lent_first());
+        assert!(!Site::Youtube.lent_first() && !Site::Other.lent_first());
     }
 
     #[test]

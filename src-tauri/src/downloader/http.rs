@@ -11,6 +11,11 @@
 //! kB/s sustained versus 3.3 MB/s when the same bytes are requested in chunks).
 //! A server that ignores `Range` simply answers 200 with the whole body, which
 //! is handled as the single-request case.
+//!
+//! A large file on a host that honours `Range` is fetched over several
+//! connections at once instead; see [`super::segmented`]. What is here is the
+//! single-connection path, and the fallback for everything that cannot be
+//! split.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +28,10 @@ use reqwest::StatusCode;
 
 use crate::downloader::control::TaskControl;
 use crate::downloader::speed::SpeedTracker;
+use crate::downloader::segmented;
+use crate::downloader::throttle::Throttle;
 use crate::error::{AppError, AppResult};
+use crate::model::SegmentProgress;
 use crate::{log_debug, log_warn};
 
 /// Bytes requested per ranged request. Large enough that per-request overhead
@@ -44,7 +52,7 @@ const MAX_STALL_RETRIES: u32 = 4;
 const _: () = assert!(LOW_RESOURCE_CHUNK_BYTES < CHUNK_BYTES);
 const _: () = assert!(LOW_RESOURCE_BUFFER_BYTES < BUFFER_BYTES);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ProgressSample {
     pub received: u64,
     pub total: Option<u64>,
@@ -52,6 +60,12 @@ pub struct ProgressSample {
     pub eta_sec: Option<f64>,
     pub percent: Option<f64>,
     pub resumable: bool,
+    /// The pieces of a split transfer and how far each has got; empty for one
+    /// fetched over a single connection.
+    pub segments: Vec<SegmentProgress>,
+    /// The engine has finished transferring and is merging or fixing what it
+    /// fetched. `percent` is then that step's own, when it can be measured.
+    pub finishing: bool,
 }
 
 pub struct FetchOptions<'a> {
@@ -61,6 +75,17 @@ pub struct FetchOptions<'a> {
     /// success.
     pub target: &'a Path,
     pub low_resource: bool,
+    /// How many connections the transfer may open. One keeps it on the
+    /// single-connection path.
+    pub connections: u32,
+    /// Start with a few connections and add more only while they make the
+    /// transfer faster, up to `connections`; see `segmented::Ramp`. Off, it
+    /// opens all of them at once.
+    pub adaptive: bool,
+    /// The budget to draw on. `None` is no limit.
+    pub throttle: Option<&'a Throttle>,
+    /// Told how many connections a host served when it turned some away.
+    pub host_accepts: Option<&'a (dyn Fn(u32) + Send + Sync)>,
 }
 
 /// Outcome of one ranged request.
@@ -82,6 +107,12 @@ pub async fn fetch(
     control: Arc<TaskControl>,
     on_progress: &mut (dyn FnMut(ProgressSample) + Send),
 ) -> AppResult<u64> {
+    if let Some(written) =
+        segmented::fetch(client, &options, options.connections, &control, on_progress).await?
+    {
+        return Ok(written);
+    }
+
     let part_path = part_path(options.target);
     let chunk_size = if options.low_resource {
         LOW_RESOURCE_CHUNK_BYTES
@@ -170,7 +201,7 @@ pub async fn fetch(
     Ok(written)
 }
 
-fn is_retryable(err: &AppError) -> bool {
+pub(crate) fn is_retryable(err: &AppError) -> bool {
     matches!(err, AppError::Network(_) | AppError::Io(_))
 }
 
@@ -198,14 +229,32 @@ async fn fetch_span(
     let status = response.status();
 
     // 416 means the partial file is at or past what the server will serve.
+    // `Content-Range: bytes */TOTAL` says which.
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
-        log_debug!("http", "range rejected at {start}; treating the file as complete");
-        return Ok(Span {
-            bytes: 0,
-            total: Some(start),
-            resumable: true,
-            whole_body: true,
-        });
+        let served = response
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(unsatisfied_total);
+        match served {
+            Some(total) if start > total => {
+                log_warn!("http", "partial file is {start} bytes, the file {total}; starting over");
+                std::fs::OpenOptions::new().write(true).open(part_path)?.set_len(0)?;
+                return Err(AppError::Network("the partial file was longer than the file".into()));
+            }
+            Some(total) if start < total => {
+                return Err(AppError::from_status(status.as_u16(), "the server refused the range"));
+            }
+            _ => {
+                log_debug!("http", "range rejected at {start}; treating the file as complete");
+                return Ok(Span {
+                    bytes: 0,
+                    total: Some(start),
+                    resumable: true,
+                    whole_body: true,
+                });
+            }
+        }
     }
 
     if !status.is_success() {
@@ -273,7 +322,7 @@ async fn fetch_span(
         // resume will pick up from.
         if control.interrupted() {
             flush(&mut file, &mut buffer)?;
-            file.sync_data()?;
+            sync(file).await?;
             return Err(AppError::Canceled);
         }
 
@@ -284,7 +333,7 @@ async fn fetch_span(
             Ok(chunk) => chunk,
             Err(err) => {
                 flush(&mut file, &mut buffer)?;
-                file.sync_data()?;
+                sync(file).await?;
                 return Err(err.into());
             }
         };
@@ -300,11 +349,13 @@ async fn fetch_span(
             emit(on_progress, tracker, total, resumable);
             *last_emit = Instant::now();
         }
+        if let Some(throttle) = options.throttle {
+            throttle.pace(chunk.len(), control).await;
+        }
     }
 
     flush(&mut file, &mut buffer)?;
-    file.sync_data()?;
-    drop(file);
+    sync(file).await?;
 
     emit(on_progress, tracker, total, resumable);
 
@@ -330,6 +381,8 @@ fn emit(
         eta_sec: tracker.eta_sec(total),
         percent: tracker.percent(total),
         resumable,
+        segments: Vec::new(),
+        finishing: false,
     });
 }
 
@@ -342,13 +395,27 @@ fn flush(file: &mut std::fs::File, buffer: &mut Vec<u8>) -> AppResult<()> {
     Ok(())
 }
 
+/// The size in a 416's `Content-Range: bytes */TOTAL`.
+fn unsatisfied_total(value: &str) -> Option<u64> {
+    value.trim().strip_prefix("bytes */")?.trim().parse().ok()
+}
+
+/// Flush `file` to disk and close it, off the async thread: a hard disk can
+/// take most of a second over it.
+async fn sync(file: std::fs::File) -> AppResult<()> {
+    tokio::task::spawn_blocking(move || file.sync_data())
+        .await
+        .map_err(|err| AppError::Io(format!("the file could not be flushed: {err}")))??;
+    Ok(())
+}
+
 pub fn part_path(target: &Path) -> PathBuf {
     let mut name = target.as_os_str().to_os_string();
     name.push(".part");
     PathBuf::from(name)
 }
 
-fn finalize(part_path: &Path, target: &Path) -> AppResult<()> {
+pub(crate) fn finalize(part_path: &Path, target: &Path) -> AppResult<()> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -362,11 +429,19 @@ fn finalize(part_path: &Path, target: &Path) -> AppResult<()> {
 /// Drop the partial file for a download the user cancelled outright.
 pub fn discard_partial(target: &Path) {
     let _ = std::fs::remove_file(part_path(target));
+    let _ = std::fs::remove_file(segmented::state_path(target));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_range_says_how_long_the_file_is() {
+        assert_eq!(unsatisfied_total("bytes */1234"), Some(1234));
+        assert_eq!(unsatisfied_total("bytes 0-9/1234"), None);
+        assert_eq!(unsatisfied_total("bytes */*"), None);
+    }
 
     #[test]
     fn part_path_appends_rather_than_replacing_the_extension() {

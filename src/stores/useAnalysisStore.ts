@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 
+import { fitContainer, fitQuality } from '@/lib/downloadOptions';
 import { titledFromHandoff, type HandoffContext } from '@/lib/handoff';
 import { normalizeUrl } from '@/lib/url';
 import * as ipc from '@/services/ipc';
@@ -9,6 +10,7 @@ import type {
   MediaMetadata,
   PlatformId,
   QualityPreference,
+  SubtitleHit,
   WatermarkPreference,
 } from '@/types';
 
@@ -26,10 +28,26 @@ export interface DownloadOptions {
   advanced: boolean;
   /** The sound track's language, where there are several. Null: the original. */
   audioLanguage: string | null;
+  /** The subtitles to fetch with it. Null: none. */
+  subtitleLanguage: string | null;
+  /** Write them into the video rather than beside it. */
+  embedSubtitles: boolean;
+  /** Subtitles picked from a subtitle site, in place of the video's own. */
+  externalSubtitle: SubtitleHit | null;
+  /** Also write each chapter as a file of its own. */
+  splitChapters: boolean;
+  /** Connections to split a file over. Null: automatic. */
+  connections: number | null;
 }
 
 interface AnalysisState {
   url: string;
+  /**
+   * The link the result on screen was read from. The field can be edited
+   * after that, and until the new text is analysed the result describes
+   * another link: Download would fetch the old one.
+   */
+  analyzedUrl: string;
   platform: PlatformId;
   phase: AnalysisPhase;
   metadata: MediaMetadata | null;
@@ -56,6 +74,8 @@ interface AnalysisState {
   analyze: (url: string, defaults: Partial<DownloadOptions>, handoff?: HandoffContext) => Promise<void>;
   cancel: () => void;
   reset: () => void;
+  /** The same link read again, as when a song's recording was chosen by hand. */
+  replaceMetadata: (metadata: MediaMetadata) => void;
   setOptions: (patch: Partial<DownloadOptions>) => void;
 }
 
@@ -69,6 +89,11 @@ const DEFAULT_OPTIONS: DownloadOptions = {
   outputDir: null,
   advanced: false,
   audioLanguage: null,
+  subtitleLanguage: null,
+  embedSubtitles: false,
+  externalSubtitle: null,
+  splitChapters: false,
+  connections: null,
 };
 
 /**
@@ -79,6 +104,7 @@ let requestToken = 0;
 
 export const useAnalysisStore = create<AnalysisState>((set, get) => ({
   url: '',
+  analyzedUrl: '',
   platform: 'unknown',
   phase: 'idle',
   metadata: null,
@@ -108,6 +134,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     const kept = handoff ?? (get().handoff?.url === url ? get().handoff : null);
     set({
       url,
+      analyzedUrl: url,
       handoff: kept,
       clipboardSuggestion: null,
       phase: 'analyzing',
@@ -143,6 +170,7 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     requestToken += 1;
     set({
       url: '',
+      analyzedUrl: '',
       platform: 'unknown',
       phase: 'idle',
       metadata: null,
@@ -152,14 +180,27 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
     });
   },
 
+  replaceMetadata: (metadata) => {
+    requestToken += 1;
+    set((state) => ({
+      phase: 'ready',
+      metadata,
+      error: null,
+      options: reconcileOptions(state.options, metadata),
+    }));
+  },
+
   setOptions: (patch) => {
     const next = { ...get().options, ...patch };
 
-    // Switching mode invalidates an explicit stream choice made for the old one.
+    // Switching mode invalidates an explicit stream choice made for the old
+    // one, and a quality chosen for it: a height has no meaning for a song.
     if (patch.mode && patch.mode !== get().options.mode) {
       next.videoFormatId = null;
       next.audioFormatId = null;
       next.container = null;
+      const metadata = get().metadata;
+      if (metadata && !patch.quality) next.quality = fitQuality(next.quality, next.mode, metadata);
     }
     set({ options: next });
   },
@@ -170,6 +211,19 @@ export const useAnalysisStore = create<AnalysisState>((set, get) => ({
  * never opens on an option this particular media cannot satisfy.
  */
 function reconcileOptions(options: DownloadOptions, metadata: MediaMetadata): DownloadOptions {
+  // A list offers nothing of its own yet, and sound or picture both fit it.
+  // Its defaults are still fitted to the kind of file: a song from a list is
+  // no more an MP4 than a single one is.
+  if (metadata.listing) {
+    const mode = options.mode === 'image' ? 'video' : options.mode;
+    return {
+      ...options,
+      mode,
+      container: mode === options.mode ? fitContainer(options.container, mode) : null,
+      quality: fitQuality(options.quality, mode, metadata),
+    };
+  }
+
   const next = { ...options };
 
   const hasVideo = metadata.formats.some((format) => format.hasVideo);
@@ -185,11 +239,15 @@ function reconcileOptions(options: DownloadOptions, metadata: MediaMetadata): Do
     next.mode = hasVideo ? 'video' : 'audio';
   }
 
-  // A default container belongs to the default mode: an MP4 preference means
-  // nothing for a photo, and would otherwise try to "convert" one into video.
-  if (next.mode !== options.mode) {
-    next.container = null;
-  }
+  // A default container belongs to the kind of file it was chosen for: an MP4
+  // preference means nothing for a photo, and would otherwise try to "convert"
+  // one into video -- and the Settings default is checked as well, since the
+  // default type there need not be the kind it was set for.
+  next.container = next.mode === options.mode ? fitContainer(next.container, next.mode) : null;
+
+  // The same for the quality, which also has to be one this medium offers,
+  // or the menu opens on a blank.
+  next.quality = fitQuality(next.quality, next.mode, metadata);
 
   // Only offer "without watermark" where a clean rendition genuinely exists.
   if (metadata.watermarkSupport !== 'cleanAvailable') {

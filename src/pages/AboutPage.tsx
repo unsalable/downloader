@@ -1,10 +1,10 @@
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { ExternalLink, Play, ShieldCheck } from 'lucide-react';
+import { Compass, ExternalLink, Play, ShieldCheck } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
 import { UpdateRow } from '@/components/settings/UpdateRow';
 import { ListGroup } from '@/components/ui/ListGroup';
-import { Logo } from '@/components/layout/Logo';
+import { Logo, Wordmark } from '@/components/layout/Logo';
 import { PageHeader } from '@/components/ui/PageHeader';
 import { SettingGroup, SettingRow } from '@/components/ui/SettingRow';
 import { useTranslation } from '@/i18n';
@@ -21,7 +21,14 @@ const BODY_SIZE = IS_MOBILE ? 'text-[13px]' : 'text-[12.5px]';
  * `onPlayIntro` is the phone's: the first-run film, played again on request.
  * Without it -- the desktop, which has no film -- the row is not there.
  */
-export function AboutPage({ onPlayIntro }: { onPlayIntro?: () => void }) {
+export function AboutPage({
+  onPlayIntro,
+  onStartTour,
+}: {
+  onPlayIntro?: () => void;
+  /** The walk through the app, taken again. */
+  onStartTour?: () => void;
+}) {
   const { t } = useTranslation();
   const [licenses, setLicenses] = useState<LicenseEntry[]>([]);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
@@ -46,12 +53,30 @@ export function AboutPage({ onPlayIntro }: { onPlayIntro?: () => void }) {
             exists. Releases carry no version number; the build's commit is what
             tells one from the next. */}
         <ListGroup>
-          <div className={cn('flex items-center gap-3.5 px-4', IS_MOBILE ? 'py-4' : 'py-3.5')}>
-            <Logo size={40} className="shrink-0" />
-            {/* English whatever the interface language, and marked as such so
-                it is read out -- and cased -- as English. */}
-            <div lang="en" className="min-w-0 truncate text-[15px] font-semibold text-fg">
-              {t('app.name')}
+          {/* The app's own card: the mark in a haze of its colours, the short
+              name as the lockup sets it, and the full one under it. */}
+          <div className={cn('relative overflow-hidden px-5', IS_MOBILE ? 'py-5' : 'py-6')}>
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute -left-16 -top-24 size-72 rounded-full bg-[radial-gradient(closest-side,rgb(255_122_61/0.22),rgb(255_168_56/0.08)_60%,transparent)]"
+            />
+            <div className="relative flex items-center gap-4">
+              <Logo
+                size={IS_MOBILE ? 48 : 56}
+                className="shrink-0 transition-transform duration-700 ease-out-quint hover:rotate-90"
+              />
+              <div className="min-w-0">
+                <Wordmark
+                  name={t('app.name')}
+                  className="block text-[24px] font-bold leading-tight tracking-[-0.03em] text-fg"
+                />
+                {/* English whatever the interface language, and marked as such
+                    so it is read out -- and cased -- as English. */}
+                <div lang="en" className="mt-0.5 truncate text-[13px] font-medium text-fg-muted">
+                  {t('app.fullName')}
+                </div>
+                <div className="mt-1 truncate text-[12.5px] text-fg-faint">{t('welcome.subtitle')}</div>
+              </div>
             </div>
           </div>
           <UpdateRow />
@@ -67,6 +92,20 @@ export function AboutPage({ onPlayIntro }: { onPlayIntro?: () => void }) {
             >
               <span className={cn('min-w-0 flex-1 text-fg', TITLE_SIZE)}>{t('intro.replay')}</span>
               <Play size={15} aria-hidden="true" className="shrink-0 text-fg-faint" />
+            </button>
+          )}
+          {onStartTour && (
+            <button
+              type="button"
+              onClick={onStartTour}
+              className={cn(
+                'flex w-full items-center gap-3 px-4 text-left',
+                'transition-colors duration-150 ease-out-quint active:bg-surface-active',
+                IS_MOBILE ? 'py-3.5' : 'py-2.5 hover:bg-surface-hover',
+              )}
+            >
+              <span className={cn('min-w-0 flex-1 text-fg', TITLE_SIZE)}>{t('tour.replay')}</span>
+              <Compass size={15} aria-hidden="true" className="shrink-0 text-fg-faint" />
             </button>
           )}
         </ListGroup>

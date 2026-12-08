@@ -143,7 +143,7 @@ export function Modal({
             exit={{ opacity: 0, transition: T.spatialOut }}
             transition={T.spatial}
             onClick={onClose}
-            className="absolute inset-0 bg-scrim"
+            className="absolute inset-0 bg-scrim backdrop-blur-[3px]"
           />
           <motion.div
             ref={panelRef}
@@ -191,7 +191,7 @@ export function Modal({
             {children && <div className="min-h-0 flex-1 overflow-y-auto px-6 py-1">{children}</div>}
 
             {footer && (
-              <footer className="flex items-center justify-end gap-2 px-6 pb-5 pt-4">
+              <footer className="flex flex-wrap items-center justify-end gap-2 px-6 pb-5 pt-4">
                 {footer}
               </footer>
             )}

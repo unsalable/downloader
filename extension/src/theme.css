@@ -1,0 +1,143 @@
+/* The app's tokens, cut down to what two small pages use.
+   Same names and same values as src/styles/globals.css, so the popup reads as
+   part of the window it talks to. The browser decides light or dark here: a
+   popup has no Appearance setting to consult and no room for one. */
+
+@font-face {
+  font-family: "InterVariable";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("fonts/InterVariable.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: light;
+
+  --bg: #f7f5f2;
+  --surface: #ffffff;
+  --surface-active: #eeeae6;
+  --surface-sunken: #f1ede9;
+
+  --fill: rgb(70 40 20 / 0.055);
+  --fill-hover: rgb(70 40 20 / 0.085);
+  --fill-active: rgb(70 40 20 / 0.12);
+
+  --border: rgb(70 40 20 / 0.09);
+  --border-strong: rgb(70 40 20 / 0.17);
+  --card-edge: rgb(70 40 20 / 0.08);
+  --card-shadow: 0 1px 2px rgb(70 40 20 / 0.04), 0 6px 20px -12px rgb(70 40 20 / 0.12);
+
+  --text-primary: #1c1816;
+  --text-secondary: #5e5752;
+  --text-tertiary: #6a625c;
+
+  --accent: #b23c0b;
+  --accent-hover: #983309;
+  --accent-fg: #ffffff;
+  --accent-soft: rgb(178 60 11 / 0.1);
+  /* The mark's gradient, as the app's call to action wears it. */
+  --accent-gradient: linear-gradient(135deg, #c44c0c 0%, #a9380a 100%);
+  --accent-glow: rgb(196 76 12 / 0.38);
+
+  --success: #0e7046;
+  --warning: #8a5707;
+  --error: #b4271c;
+  --error-soft: rgb(180 39 28 / 0.1);
+
+  --radius-control: 10px;
+  --radius-thumb: 9px;
+  --radius-card: 16px;
+
+  --font: "InterVariable", -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+
+  /* The app's motion: one curve, and the micro and component tempos from
+     src/lib/motion.ts. */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-micro: 150ms;
+  --t-component: 260ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+
+    --bg: #141211;
+    --surface: #211e1c;
+    --surface-active: #312c2a;
+    --surface-sunken: #191615;
+
+    --fill: rgb(255 240 228 / 0.07);
+    --fill-hover: rgb(255 240 228 / 0.11);
+    --fill-active: rgb(255 240 228 / 0.15);
+
+    --border: rgb(255 240 228 / 0.08);
+    --border-strong: rgb(255 240 228 / 0.15);
+    /* Light catching the top edge of a dark card, rather than a shadow. */
+    --card-edge: rgb(255 240 228 / 0.06);
+    --card-shadow: inset 0 1px 0 rgb(255 240 228 / 0.035);
+
+    --text-primary: #f6f2ee;
+    --text-secondary: #b9b1ab;
+    --text-tertiary: #a19892;
+
+    --accent: #ff8a4c;
+    --accent-hover: #ff9d69;
+    --accent-fg: #1d0e05;
+    --accent-soft: rgb(255 138 76 / 0.14);
+    --accent-gradient: linear-gradient(135deg, #ffa346 0%, #ff6a3d 100%);
+    --accent-glow: rgb(255 106 61 / 0.45);
+
+    --success: #58cd8e;
+    --warning: #efc059;
+    --error: #ff857a;
+    --error-soft: rgb(255 133 122 / 0.14);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font);
+  color: var(--text-primary);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3,
+p,
+ol {
+  margin: 0;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+/* Every state has to be readable and every control reachable with this on, so
+   nothing here depends on an animation having run: things change between one
+   frame and the next instead. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

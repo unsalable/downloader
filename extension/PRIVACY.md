@@ -1,11 +1,11 @@
-# Privacy policy — Universal Downloader Connector
+# Privacy policy — Universal Media Downloader+ Connector
 
 _Last updated: 18 October 2026_
 
 This extension does not have a server. Nothing it sees is sent to the
 developer, to any website, or to any third party. There is no analytics, no
 telemetry and no account. The only thing it ever sends anything to is the
-Universal Downloader application on your own computer.
+Universal Media Downloader+ application on your own computer.
 
 **This policy is for the full edition** -- the one on addons.mozilla.org and
 the one published with the app for loading unpacked. The copy from the
@@ -22,6 +22,23 @@ that they are not media. What it keeps is held in the browser's session
 storage, in memory: the list for a tab is dropped when the tab moves to another
 page or closes, and all of it is gone when the browser closes.
 
+**The playlists a video player is given.** Some players can ask for a stream's
+playlist only once, so the extension keeps the answer the player received. In
+every build but the Chrome Web Store's, a small script runs in each page and
+looks at the first bytes of the responses to that page's own scripts, long
+enough to see whether they are a playlist. Everything else is left unread. A
+playlist's text joins the tab's list in session storage and is dropped with it,
+and reaches the app, on the same computer, only for the row you press or
+preview.
+
+**The subtitles a page's player loads.** When a player turns on a subtitle
+track (a `<track>` element), the browser downloads and reads it for the page.
+In every build but the Chrome Web Store's, the same small script copies the
+lines the browser read, with the track's address, language and label, so the
+app can offer that subtitle beside the video; the file is not asked for again.
+They join the tab's list in session storage, are dropped with it, and reach
+the app only with a link you send.
+
 **The page you open the popup on.** When you click the toolbar icon, the
 extension reads the current tab's title, its preview image address, and its
 `<video>` and `<audio>` elements (their address, poster, length and size, and
@@ -30,6 +47,10 @@ length it may read the stream's playlist again, from inside the page that
 loaded it -- the same request the page made, often answered from the browser's
 cache. The popup shows the page's preview images, loaded from the site that
 serves them.
+
+**What you right-click.** When you choose one of the extension's items in the
+right-click menu, or press its shortcut, the address of that link, media or
+page goes to the app with the page it is on. Nothing is read before you do.
 
 **The element you pick on the page.** When you press **Pick from the page**
 in the popup, the extension outlines the video, sound or picture under your
@@ -58,7 +79,7 @@ and turning one on does not turn on another.
 
 ## What it sends, and where
 
-To one place: a program called `ud-bridge.exe`, part of the Universal Downloader
+To one place: a program called `ud-bridge.exe`, part of the Universal Media Downloader+
 desktop application, running on the same computer as your browser. Chrome starts
 that program itself, over its native messaging channel, and only for this
 extension.
@@ -104,6 +125,12 @@ extension.
   turn the switch off. If the browser has no cookies for that site, nothing is
   kept, and what was held for the site before goes.
 
+The extension never sends anything to a phone. The desktop app can pass the
+sessions it holds on to its own phone app, but only the ones you tick under
+Send to phone and only when that phone scans the code the app then shows:
+straight over your own network, encrypted with a key that is only in that
+code, and through no server.
+
 You can confirm all of this by reading `background.js`, which is not minified
 or obfuscated.
 
@@ -111,9 +138,11 @@ or obfuscated.
 
 In `chrome.storage.local`, on your own machine: a random identifier for this
 browser profile (so the app can tell one Chrome profile from another), whether
-you turned the YouTube session off, whether you turned the TikTok session and
-Session on other sites on, and what the app last said about this profile's
-connection (connected, turned off in the app, or not connected).
+you turned the YouTube session off, whether you turned the TikTok, Reddit and X
+sessions and Session on other sites on, what the app last said about this
+profile's connection (connected, turned off in the app, or not connected), and,
+for a copy loaded unpacked, the last version number it reloaded itself for after
+the app updated its folder.
 
 In `chrome.storage.session`, in memory: the per-tab lists described above,
 and the element you picked, until you close it or the tab leaves that page.
@@ -140,17 +169,17 @@ extension marks it as protected and offers no way to download it.
 
 ## Contact
 
-Questions and reports: https://github.com/unsalable/downloader/issues
+Questions and reports: https://github.com/zearkreast/downloader-plus/issues
 
 ---
 
-# Gizlilik politikası — Universal Downloader Connector
+# Gizlilik politikası — Universal Media Downloader+ Connector
 
 _Son güncelleme: 18 Ekim 2026_
 
 Bu eklentinin sunucusu yok. Gördüğü hiçbir şey geliştiriciye, herhangi bir
 siteye veya üçüncü bir tarafa gönderilmiyor. Analitik yok, telemetri yok, hesap
-yok. Bir şey gönderdiği tek yer, kendi bilgisayarınızdaki Universal Downloader
+yok. Bir şey gönderdiği tek yer, kendi bilgisayarınızdaki Universal Media Downloader+
 uygulamasıdır.
 
 **Bu politika tam sürüm içindir** -- addons.mozilla.org'daki ve uygulamayla
@@ -167,6 +196,16 @@ ve çerçevenin istediğine. Diğer isteklere yalnızca medya olmadıklarını g
 kadar bakılır. Tuttukları tarayıcının oturum deposunda, bellekte durur: bir
 sekmenin listesi sekme başka bir sayfaya geçince ya da kapanınca silinir,
 tarayıcı kapanınca hepsi gider.
+
+**Oynatıcıya verilen oynatma listeleri ve altyazılar.** Bazı oynatıcılar bir
+akışın oynatma listesini yalnızca bir kez isteyebilir; bu yüzden eklenti,
+oynatıcının aldığı cevabı saklar. Bir oynatıcı bir altyazıyı (`<track>`
+öğesi) açtığında da tarayıcının sayfa için okuduğu satırları, altyazının
+adresi, dili ve adıyla birlikte kopyalar; dosya yeniden istenmez. Chrome Web
+Mağazası dışındaki her sürümde bunu her sayfada çalışan küçük bir betik yapar
+ve sayfanın başka hiçbir yanıtını okumaz. Bunlar sekmenin listesiyle birlikte
+oturum deposunda durur, onunla silinir ve aynı bilgisayardaki uygulamaya
+yalnızca sizin gönderdiğiniz bir bağlantıyla gider.
 
 **Açılır pencereyi açtığınız sayfa.** Araç çubuğundaki simgeye tıkladığınızda
 eklenti, geçerli sekmenin başlığını, önizleme görselinin adresini ve
@@ -207,7 +246,7 @@ açmak diğerlerini açmaz.
 
 ## Neyi, nereye gönderiyor
 
-Tek bir yere: bilgisayarınızda çalışan, Universal Downloader masaüstü
+Tek bir yere: bilgisayarınızda çalışan, Universal Media Downloader+ masaüstü
 uygulamasının parçası olan `ud-bridge.exe` adlı programa. O programı Chrome'un
 kendisi başlatır, kendi yerel mesajlaşma kanalı üzerinden, yalnızca bu eklenti
 için.
@@ -258,10 +297,11 @@ okuyarak doğrulayabilirsiniz.
 
 Kendi makinenizdeki `chrome.storage.local` içinde: bu tarayıcı profili için
 rastgele bir tanımlayıcı (uygulama bir Chrome profilini diğerinden ayırabilsin
-diye), YouTube oturumunu kapatıp kapatmadığınız, TikTok oturumunu ve Diğer
-sitelerde oturum anahtarını açıp açmadığınız ve uygulamanın bu profilin
-bağlantısı hakkında en son ne dediği (bağlı, uygulamada kapalı ya da bağlı
-değil).
+diye), YouTube oturumunu kapatıp kapatmadığınız, TikTok, Reddit ve X
+oturumlarını ve Diğer sitelerde oturum anahtarını açıp açmadığınız, uygulamanın
+bu profilin bağlantısı hakkında en son ne dediği (bağlı, uygulamada kapalı ya da
+bağlı değil) ve paketlenmemiş yüklenen bir kopyada, uygulama klasörünü
+güncelledikten sonra kendini en son hangi sürüm için yeniden yüklediği.
 
 `chrome.storage.session` içinde, bellekte: yukarıda anlatılan sekme listeleri
 ve siz kapatana ya da sekme o sayfadan ayrılana kadar seçtiğiniz öğe.
@@ -290,4 +330,4 @@ işaretler ve indirmek için hiçbir yol sunmaz.
 
 ## İletişim
 
-Sorular ve bildirimler: https://github.com/unsalable/downloader/issues
+Sorular ve bildirimler: https://github.com/zearkreast/downloader-plus/issues

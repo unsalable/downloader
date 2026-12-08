@@ -2,18 +2,26 @@ import { AnimatePresence, motion, useReducedMotionConfig } from 'motion/react';
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 
-import { DesktopUpdater } from '@/components/DesktopUpdater';
-import { UpdatePrompt } from '@/components/UpdatePrompt';
-import { WelcomeScreen } from '@/components/WelcomeScreen';
 import { IntroBoundary } from '@/components/intro/IntroBoundary';
+import { WelcomeScreen } from '@/components/intro/WelcomeScreen';
+import { Tour } from '@/components/tour/Tour';
+import { DESKTOP_TOUR, MOBILE_TOUR, markTour, tourPending } from '@/components/tour/steps';
 import { Background } from '@/components/layout/Background';
 import { BottomNav, PHONE_TABS } from '@/components/layout/BottomNav';
-import { Sidebar, type Route } from '@/components/layout/Sidebar';
-import { Topbar } from '@/components/layout/Topbar';
+import { NAV_ORDER, Sidebar, type Route } from '@/components/layout/Sidebar';
+import { ROUTE_TITLES, Topbar } from '@/components/layout/Topbar';
+import { DesktopUpdater } from '@/components/updates/DesktopUpdater';
+import { TransferLinkPrompt } from '@/components/settings/TransferLinkPrompt';
+import { transferLinkIn, type TransferLink } from '@/components/settings/phoneTransfer';
+import { PackageMovePrompt } from '@/components/updates/PackageMovePrompt';
+import { packageMove, type PackageMove } from '@/components/updates/packageMove';
+import { UpdatePrompt } from '@/components/updates/UpdatePrompt';
 import type { UrlInputHandle } from '@/components/home/UrlInput';
+import type { HomeRequest } from '@/pages/HomePage';
 import { openLayers, onLayersChange } from '@/hooks/useBackLayer';
 import { useClipboardMonitor } from '@/hooks/useClipboardMonitor';
 import { useHotkeys } from '@/hooks/useHotkeys';
+import { useTaskbarProgress } from '@/hooks/useTaskbarProgress';
 import { cn } from '@/lib/cn';
 import { homeFromHandoff } from '@/lib/handoff';
 import {
@@ -24,13 +32,17 @@ import {
   type PhoneMove,
 } from '@/lib/motion';
 import { IS_MOBILE } from '@/lib/platform';
+import { effectiveUiStyle } from '@/lib/uiStyle';
+import { useTranslation } from '@/i18n';
+import { quickRequest } from '@/lib/quickRequest';
 import { extractFirstUrl } from '@/lib/url';
 import { AboutPage } from '@/pages/AboutPage';
 import { ConvertPage } from '@/pages/ConvertPage';
-import { DownloadsPage, showDownloadsSegment } from '@/pages/DownloadsPage';
+import { DownloadsPage, QueueEndingDialog, showDownloadsSegment } from '@/pages/DownloadsPage';
 import { EditorPage } from '@/pages/EditorPage';
 import { HistoryPage } from '@/pages/HistoryPage';
 import { HomePage } from '@/pages/HomePage';
+import { SubscriptionsPage } from '@/pages/SubscriptionsPage';
 import { SettingsPage, type SettingsSection } from '@/pages/SettingsPage';
 import * as ipc from '@/services/ipc';
 import { useAnalysisStore } from '@/stores/useAnalysisStore';
@@ -72,6 +84,21 @@ interface NavState {
 }
 
 type NavRequest = Pick<NavState, 'route' | 'section'>;
+
+/** The screens that share one title as tabs, in the order the tabs read. */
+const TITLE_TABS: readonly (readonly Route[])[] = [
+  ['editor', 'convert'],
+  ['downloads', 'history', 'subscriptions'],
+];
+
+/** 1 when `to` is a tab right of `from` in the same title, -1 left of it, 0 otherwise. */
+function titleTabSide(from: Route, to: Route): number {
+  for (const tabs of TITLE_TABS) {
+    const [a, b] = [tabs.indexOf(from), tabs.indexOf(to)];
+    if (a >= 0 && b >= 0 && a !== b) return b > a ? 1 : -1;
+  }
+  return 0;
+}
 
 const HOME: NavState = { route: 'home', section: null, tab: 'home' };
 
@@ -120,8 +147,12 @@ function moveBetween(from: NavState, to: NavState): PhoneMove {
  * that is showing.
  */
 function phoneState(requested: NavRequest, current: NavState): NavState {
-  if (requested.route === 'history') return { route: 'downloads', section: null, tab: 'downloads' };
+  if (requested.route === 'history' || requested.route === 'subscriptions') {
+    return { route: 'downloads', section: null, tab: 'downloads' };
+  }
   if (requested.route === 'about') return { route: 'about', section: null, tab: current.tab };
+  // Convert is the other half of Edit's tab.
+  if (requested.route === 'convert') return { route: 'convert', section: null, tab: 'editor' };
   return {
     route: requested.route,
     section: requested.route === 'settings' ? requested.section : null,
@@ -240,6 +271,7 @@ function writeHistory(history: PhoneHistory, want: Level[]) {
 }
 
 export function App() {
+  const { t } = useTranslation();
   const settings = useSettingsStore((state) => state.settings);
   const settingsLoading = useSettingsStore((state) => state.loading);
   const loadSettings = useSettingsStore((state) => state.load);
@@ -249,6 +281,7 @@ export function App() {
   const loadQueue = useQueueStore((state) => state.load);
   const replaceQueue = useQueueStore((state) => state.replace);
   const applyProgress = useQueueStore((state) => state.applyProgress);
+  const setQueueOutlook = useQueueStore((state) => state.setOutlook);
 
   const loadConversions = useConvertStore((state) => state.load);
   const replaceConversions = useConvertStore((state) => state.replace);
@@ -274,6 +307,16 @@ export function App() {
     move: 'none',
   });
   const route = nav.route;
+  // Which way the desktop's screen moves: sideways between tabs of one title,
+  // by the side the new tab is on. Worked out when the route changes, so the
+  // screen leaving and the one arriving are told the same.
+  const shownRouteRef = useRef(route);
+  const sideRef = useRef(0);
+  if (shownRouteRef.current !== route) {
+    sideRef.current = titleTabSide(shownRouteRef.current, route);
+    shownRouteRef.current = route;
+  }
+  const screenSide = sideRef.current;
   // The phone's slides are written as a whole `transform`, which the reduced
   // motion of `MotionConfig` does not reach -- it stills `x` and `scale`, not
   // a transform string -- so the system's own setting is asked here, and a
@@ -284,6 +327,14 @@ export function App() {
     () => localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1',
   );
   const urlInputRef = useRef<UrlInputHandle | null>(null);
+  // What a shortcut asked Home to do. Home carries it out once it is on
+  // screen, which from another screen is only after the screen change: a
+  // timer started with the request fired while the last screen was still
+  // leaving, and focused a field that did not exist yet.
+  const [homeRequest, setHomeRequest] = useState<HomeRequest | null>(null);
+  const askHome = useCallback((kind: HomeRequest['kind']) => {
+    setHomeRequest((previous) => ({ kind, id: (previous?.id ?? 0) + 1 }));
+  }, []);
   const mainRef = useRef<HTMLElement | null>(null);
   // The intro played again from About, which a first run does not need.
   const [introReplay, setIntroReplay] = useState(false);
@@ -292,6 +343,11 @@ export function App() {
   // the fact: a save that failed would roll it back and start the first run
   // over under the user's hand. A shared link sets only this (see below).
   const [introDone, setIntroDone] = useState(false);
+  // The walk through the app that follows the first run's welcome, and can be
+  // taken again from About.
+  const [touring, setTouring] = useState(false);
+  // A tour the app was closed in the middle of, taken up again at launch.
+  const [resumeTour, setResumeTour] = useState(tourPending);
 
   // A screen always opens at its top. The desktop's scroller outlives the
   // screen inside it, so without this, arriving at Downloads from halfway down
@@ -330,6 +386,7 @@ export function App() {
   const navigate = useCallback((requested: NavRequest) => {
     const current = navRef.current;
     if (IS_MOBILE && requested.route === 'history') showDownloadsSegment('history');
+    if (IS_MOBILE && requested.route === 'subscriptions') showDownloadsSegment('subscriptions');
     const next: NavState = IS_MOBILE
       ? phoneState(requested, current)
       : {
@@ -355,9 +412,29 @@ export function App() {
   // A download just started is the thing to look at, whichever half of the
   // phone's Downloads was open last.
   const goToDownloads = useCallback(() => {
-    if (IS_MOBILE) showDownloadsSegment('active');
+    showDownloadsSegment('active');
     setRoute('downloads');
   }, [setRoute]);
+
+  // The desktop's Downloads entry goes back to whichever of its three tabs
+  // was shown last; the first time, to the running downloads if there are
+  // any to finish, and to the history if not.
+  const downloadsTabRef = useRef<Route | null>(null);
+  useEffect(() => {
+    if (route === 'downloads' || route === 'history' || route === 'subscriptions') {
+      downloadsTabRef.current = route;
+    }
+  }, [route]);
+  const navigateFromSidebar = useCallback(
+    (next: Route) => {
+      if (next !== 'downloads') return setRoute(next);
+      const unfinished = useQueueStore
+        .getState()
+        .tasks.some((task) => !['completed', 'failed', 'canceled'].includes(task.status));
+      setRoute(downloadsTabRef.current ?? (unfinished ? 'downloads' : 'history'));
+    },
+    [setRoute],
+  );
 
   useEffect(() => {
     if (!IS_MOBILE) return;
@@ -472,6 +549,7 @@ export function App() {
     const unlisten: Promise<() => void>[] = [
       ipc.onProgress(applyProgress),
       ipc.onQueueChanged(replaceQueue),
+      ipc.onQueueOutlook(setQueueOutlook),
       ipc.onToolsChanged(applyTools),
       ipc.onToolProgress(setInstallProgress),
       ipc.onSettingsChanged(applyExternalSettings),
@@ -481,7 +559,7 @@ export function App() {
       ipc.onFetchChanged(applyFetch),
       ipc.onTimelineChanged(applyTimeline),
       ipc.onNavigate((target) => {
-        if (['home', 'downloads', 'convert', 'editor', 'history', 'settings', 'about'].includes(target)) {
+        if (['home', 'downloads', 'convert', 'editor', 'history', 'subscriptions', 'settings', 'about'].includes(target)) {
           setRoute(target as Route);
         }
       }),
@@ -548,15 +626,46 @@ export function App() {
   // holds it until asked: once at start-up for the share that launched the
   // app, and again whenever it signals that another one came in.
   const settingsReady = settings != null;
+  const [transferLink, setTransferLink] = useState<TransferLink | null>(null);
+
+  // Asked on every launch: either copy can be installed or removed meanwhile.
+  const [moving, setMoving] = useState<PackageMove>(null);
+  const [moveSeen, setMoveSeen] = useState(false);
+  useEffect(() => {
+    if (!IS_MOBILE) return;
+    void ipc.platformPackageStatus().then((status) => setMoving(packageMove(status)), () => {});
+  }, []);
   useEffect(() => {
     if (!IS_MOBILE || !settingsReady) return;
     const take = () => {
       void ipc
         .platformTakeSharedText()
         .then((text) => {
+          // A computer's Send to phone code, opened from the camera app.
+          const link = text ? transferLinkIn(text) : null;
+          if (link) {
+            setTransferLink(link);
+            setIntroReplay(false);
+            setIntroDone(true);
+            return;
+          }
           const url = text ? extractFirstUrl(text) : null;
           if (!url) return;
-          goHomeWithUrl(url);
+          const current = useSettingsStore.getState().settings;
+          if (current?.quickDownload) {
+            void ipc
+              .enqueueDownload(
+                quickRequest(url, {
+                  mode: current.defaultMode,
+                  quality: current.defaultQuality,
+                  container: current.defaultContainer,
+                }),
+              )
+              .catch(() => goHomeWithUrl(url));
+            setRoute('downloads');
+          } else {
+            goHomeWithUrl(url);
+          }
           // A link shared in while the intro plays -- or the still welcome
           // stands in for it -- moves it aside: the user has just done what
           // the film teaches, and is waiting on the link, not on the film.
@@ -570,7 +679,7 @@ export function App() {
     take();
     window.addEventListener(ipc.SHARED_TEXT_EVENT, take);
     return () => window.removeEventListener(ipc.SHARED_TEXT_EVENT, take);
-  }, [goHomeWithUrl, settingsReady]);
+  }, [goHomeWithUrl, setRoute, settingsReady]);
 
   // A video handed over by the browser extension waits in the bridge's inbox
   // until the app takes it: once at start-up, for the press that launched the
@@ -593,6 +702,19 @@ export function App() {
       const latest = handoffs[handoffs.length - 1];
       const current = useSettingsStore.getState().settings;
       if (!latest || !current) return;
+      // Asked to skip Home: every one of them goes into the queue as the
+      // popup previewed it, rather than the last one onto a screen that
+      // holds a single link.
+      if (current.quickDownload) {
+        for (const handoff of handoffs) {
+          const { url, options, context } = homeFromHandoff(handoff, current);
+          void ipc.enqueueDownload(quickRequest(url, options, context)).catch(() => {});
+        }
+        setIntroReplay(false);
+        setIntroDone(true);
+        setRoute('downloads');
+        return;
+      }
       const { url, options, context } = homeFromHandoff(latest, current);
       // Out of the first run's way, as for a link shared in on a phone: the
       // user has just pressed İndir and is waiting on that, not on the
@@ -650,24 +772,41 @@ export function App() {
 
   const hotkeyHandlers = useMemo(
     () => ({
+      // Takes what is on the clipboard to Home and analyses it, from any
+      // screen -- it used to only open Home and leave the paste to the user.
       pasteUrl: () => {
         setRoute('home');
-        window.setTimeout(() => urlInputRef.current?.focus(), 40);
+        askHome('paste');
       },
+      // Whatever Home's next step is: Download when a result is ready, Analyze
+      // when a link is waiting in the field, and otherwise the field itself.
+      // It is let through while typing so the address field can use it, and
+      // in any other field it is left to the field.
       download: () => {
-        // Handled by the Home screen's own Enter binding when a result is on
-        // screen; from anywhere else, the useful action is to focus the field.
+        const typing = document.activeElement?.matches('input, textarea, [contenteditable="true"]');
+        if (typing && navRef.current.route !== 'home') return;
         setRoute('home');
-        window.setTimeout(() => urlInputRef.current?.focus(), 40);
+        askHome('primary');
       },
       openDownloads: () => setRoute('downloads'),
       openHistory: () => setRoute('history'),
       openSettings: () => setRoute('settings'),
     }),
+    [askHome, setRoute],
+  );
+
+  // Ctrl+1 ... Ctrl+8: the sidebar's places, top to bottom. The phone has no
+  // keyboard to speak of and a different set of places.
+  const goToPlace = useCallback(
+    (position: number) => {
+      const target = NAV_ORDER[position - 1];
+      if (!IS_MOBILE && target) setRoute(target);
+    },
     [setRoute],
   );
 
-  useHotkeys(settings?.hotkeys ?? ({} as never), hotkeyHandlers);
+  useHotkeys(settings?.hotkeys ?? ({} as never), hotkeyHandlers, goToPlace);
+  useTaskbarProgress(!IS_MOBILE);
 
   // Counts, not lists: a count that has not changed does not re-render.
   const inFlight = useQueueStore((state) => selectInFlightCount(state.tasks));
@@ -690,12 +829,24 @@ export function App() {
   // motion -- or the app has been told to -- it is the still welcome instead,
   // the one the desktop shows, which has no film.
   const filmAllowed = IS_MOBILE && !stillScreens && !settings.reduceMotion && !settings.lowResourceMode;
+  // Home is where the tour starts: its first stop is the link field.
+  const startTour = () => {
+    markTour('pending');
+    setRoute('home');
+    setTouring(true);
+  };
+  const endTour = () => {
+    markTour('done');
+    setTouring(false);
+    setResumeTour(false);
+  };
   if (!settings.onboardingComplete && !filmAllowed && !introDone) {
     return (
       <WelcomeScreen
         onStart={() => {
           setIntroDone(true);
           void updateSettings({ onboardingComplete: true });
+          startTour();
         }}
       />
     );
@@ -704,7 +855,10 @@ export function App() {
   const closeIntro = () => {
     setIntroReplay(false);
     setIntroDone(true);
-    if (!settings.onboardingComplete) void updateSettings({ onboardingComplete: true });
+    if (!settings.onboardingComplete) {
+      void updateSettings({ onboardingComplete: true });
+      startTour();
+    }
   };
   // A touch of the film pays for its history entry, so the system Back can
   // reach it (see IntroScreen): the film arrived with no touch to write one.
@@ -723,6 +877,14 @@ export function App() {
   // With only a minimum here, the editor's height was its content's, and a tall
   // settings column grew the whole screen and pushed the timeline off the
   // bottom.
+  const uiStyle = effectiveUiStyle(settings);
+  const showOneUiHeroTitle =
+    IS_MOBILE &&
+    uiStyle === 'oneUi' &&
+    !nav.section &&
+    !immersive &&
+    route !== 'home' &&
+    route !== 'about';
   const fill = cn('flex flex-col', route === 'editor' ? 'h-full' : 'min-h-full');
 
   const screen = (
@@ -731,18 +893,25 @@ export function App() {
         <HomePage
           settings={settings}
           inputRef={urlInputRef}
+          request={homeRequest}
           onGoToDownloads={goToDownloads}
+          onOpenSubscriptions={() => setRoute('subscriptions')}
           // A section to point at opens Settings already at it; the desktop
           // keeps it for the settings route, and the phone opens it as its page.
           onOpenSettings={(section) => (section ? setSettingsSection(section) : setRoute('settings'))}
         />
       )}
-      {route === 'downloads' && <DownloadsPage onGoHome={() => setRoute('home')} />}
-      {route === 'convert' && <ConvertPage settings={settings} />}
+      {route === 'downloads' && <DownloadsPage onGoHome={() => setRoute('home')} onSwitch={setRoute} />}
+      {route === 'convert' && <ConvertPage settings={settings} onSwitch={setRoute} />}
       {/* On a phone it answers the Back gesture itself while a clip is open. */}
-      {route === 'editor' && <EditorPage settings={settings} onBackRef={editorBackRef} />}
+      {route === 'editor' && (
+        <EditorPage settings={settings} onBackRef={editorBackRef} onSwitch={setRoute} />
+      )}
       {/* The desktop's alone: a phone sends History to Downloads. */}
-      {route === 'history' && <HistoryPage onGoHome={() => setRoute('home')} />}
+      {route === 'history' && <HistoryPage onGoHome={() => setRoute('home')} onSwitch={setRoute} />}
+      {route === 'subscriptions' && (
+        <SubscriptionsPage onGoHome={() => setRoute('home')} onSwitch={setRoute} />
+      )}
       {route === 'settings' && (
         <SettingsPage
           settings={settings}
@@ -753,7 +922,10 @@ export function App() {
       {route === 'about' && (
         // Offered only where the film would play on a first run: with motion
         // turned down, the film is not what the app shows.
-        <AboutPage onPlayIntro={filmAllowed ? () => setIntroReplay(true) : undefined} />
+        <AboutPage
+          onPlayIntro={filmAllowed ? () => setIntroReplay(true) : undefined}
+          onStartTour={startTour}
+        />
       )}
     </>
   );
@@ -769,7 +941,8 @@ export function App() {
       {!IS_MOBILE && (
         <Sidebar
           route={route}
-          onNavigate={setRoute}
+          onNavigate={navigateFromSidebar}
+          onOpenActivity={goToDownloads}
           collapsed={collapsed}
           onToggleCollapsed={toggleCollapsed}
           activeCount={inFlight}
@@ -821,21 +994,34 @@ export function App() {
                       inert={immersive}
                       className="absolute inset-x-0 top-0 z-20"
                     >
-                      <Topbar route={route} onOpenAbout={openAbout} onBack={closeOver} />
+                      <Topbar route={route} onOpenAbout={openAbout} onBack={closeOver} uiStyle={uiStyle} />
                     </motion.div>
                   </>
                 )}
                 <div className="min-h-0 flex-1 overflow-y-auto">
-                  <div className={fill}>{screen}</div>
+                  <div className={fill}>
+                    {showOneUiHeroTitle && (
+                      <div className="shrink-0 px-5 pb-4 pt-7">
+                        <h2 className="text-[30px] font-bold leading-[1.12] tracking-[-0.03em] text-fg">
+                          {t(ROUTE_TITLES[route])}
+                        </h2>
+                      </div>
+                    )}
+                    {screen}
+                  </div>
                 </div>
               </motion.div>
             </AnimatePresence>
           </main>
         ) : (
-          <main ref={mainRef} className="relative z-10 min-h-0 flex-1 overflow-y-auto">
-            <AnimatePresence mode="wait">
+          <main
+            ref={mainRef}
+            className="relative z-10 min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+          >
+            <AnimatePresence mode="wait" custom={screenSide}>
               <motion.div
                 key={route}
+                custom={screenSide}
                 variants={SCREEN}
                 initial="initial"
                 animate="animate"
@@ -854,7 +1040,12 @@ export function App() {
           // slides down out of the way over the editor's lower edge. It stays
           // mounted throughout, only inert while it is away.
           <>
-            {!immersive && <div aria-hidden="true" className="h-16 shrink-0" />}
+            {!immersive && (
+              <div
+                aria-hidden="true"
+                className={cn('shrink-0', uiStyle === 'hyperOs' ? 'h-[76px]' : 'h-16')}
+              />
+            )}
             <motion.div
               variants={PHONE_TAB_BAR}
               custom={stillScreens}
@@ -868,6 +1059,7 @@ export function App() {
                 onNavigate={setRoute}
                 activeCount={inFlight}
                 convertingCount={converting}
+                uiStyle={uiStyle}
               />
             </motion.div>
           </>
@@ -878,10 +1070,19 @@ export function App() {
           meanwhile would open unseen under it, and a Back meant for the film
           would put the update off instead. One found during a replay opens
           when the film has gone. */}
+      {transferLink && <TransferLinkPrompt link={transferLink} onClose={() => setTransferLink(null)} />}
+      {moving && !moveSeen && settings.onboardingComplete && !introShown && (
+        <PackageMovePrompt move={moving} onClose={() => setMoveSeen(true)} />
+      )}
       {IS_MOBILE ? (
-        settings.onboardingComplete && !introShown && <UpdatePrompt />
+        // Once the new copy is installed, the old one would offer it over and
+        // over: Android installs it beside, never over.
+        settings.onboardingComplete && !introShown && moving !== 'moved' && <UpdatePrompt />
       ) : (
-        <DesktopUpdater />
+        <>
+          <DesktopUpdater />
+          <QueueEndingDialog />
+        </>
       )}
 
       <AnimatePresence>
@@ -895,6 +1096,9 @@ export function App() {
           </IntroBoundary>
         )}
       </AnimatePresence>
+      {(touring || (resumeTour && settings.onboardingComplete)) && !introShown && (
+        <Tour steps={IS_MOBILE ? MOBILE_TOUR : DESKTOP_TOUR} onFinish={endTour} onSkip={endTour} />
+      )}
     </div>
   );
 }

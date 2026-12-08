@@ -19,20 +19,30 @@
 use serde::{Deserialize, Serialize};
 
 use crate::downloader::DownloadPreview;
+use crate::model::{CapturedPlaylist, CapturedSubtitle};
 
 /// The native messaging host name. Registered under this key for every
 /// supported browser, and named by the extension in `connectNative`.
+#[cfg(not(feature = "debug-edition"))]
 pub const HOST_NAME: &str = "com.universaldownloader.bridge";
+/// A test copy registers under a name of its own: both copies rewrite their
+/// registry values on every launch, and sharing one name would hand the
+/// installed copy's extension to whichever app started last.
+#[cfg(feature = "debug-edition")]
+pub const HOST_NAME: &str = "com.universaldownloader.bridge.debug";
 
 /// The wire version. Bumped only for a breaking change; `Request` and
 /// `Response` are otherwise extended with optional fields, which an older peer
 /// ignores and a newer peer treats as absent.
 pub const WIRE_VERSION: u32 = 1;
 
-/// Chrome refuses a message larger than 1 MB in either direction. A push of a
-/// full YouTube cookie jar is a few kilobytes, so anything approaching this is
-/// a bug or an attempt to exhaust memory, and is rejected before allocation.
+/// The browser refuses an answer from the host larger than 1 MB.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// The most the extension may send. Chrome allows 64 MiB that way and a film's
+/// playlists take a few, so anything past this is a bug or an attempt to exhaust
+/// memory, and is rejected before allocation.
+pub const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Extension ids the host will talk to.
 ///
@@ -78,7 +88,12 @@ pub fn origin_allowed(origin: &str) -> bool {
 /// the listing on addons.mozilla.org and an unpacked copy alike. It is named in
 /// the Firefox host manifest's `allowed_extensions`, the field Firefox reads in
 /// place of Chrome's `allowed_origins`.
-pub const FIREFOX_EXTENSION_ID: &str = "connector@universaldownloader.app";
+#[cfg(not(feature = "debug-edition"))]
+pub const FIREFOX_EXTENSION_ID: &str = "connector@umdplus.app";
+/// Firefox allows one add-on per id, so a test copy loaded beside the one from
+/// addons.mozilla.org needs an id of its own.
+#[cfg(feature = "debug-edition")]
+pub const FIREFOX_EXTENSION_ID: &str = "connector-debug@umdplus.app";
 
 /// Whether the browser started this host for one of our extensions, from the
 /// arguments it passed.
@@ -111,7 +126,7 @@ mod caller_tests {
 
         assert!(!caller_allowed(&args(&[exe, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"])));
         assert!(!caller_allowed(&args(&[exe, r"C:\x\m.json", "other@example.com"])));
-        assert!(!caller_allowed(&args(&[exe, r"C:\x\m.json", "connector@universaldownloader.appx"])));
+        assert!(!caller_allowed(&args(&[exe, r"C:\x\m.json", "connector@umdplus.appx"])));
         assert!(!caller_allowed(&args(&[exe])));
     }
 }
@@ -164,11 +179,19 @@ impl Browser {
 pub enum Site {
     Youtube,
     Tiktok,
+    Reddit,
+    X,
     Other,
 }
 
 impl Site {
-    pub const ALL: [Site; 3] = [Site::Youtube, Site::Tiktok, Site::Other];
+    pub const ALL: [Site; 5] = [Site::Youtube, Site::Tiktok, Site::Reddit, Site::X, Site::Other];
+
+    /// The sites whose session, when there is one, is lent to the first
+    /// attempt of a link of theirs rather than kept back for a refusal.
+    pub fn lent_first(self) -> bool {
+        matches!(self, Site::Tiktok | Site::Reddit | Site::X)
+    }
 }
 
 /// The registrable part of a host -- `bbc.co.uk` for `www.bbc.co.uk`,
@@ -177,7 +200,7 @@ impl Site {
 /// on its own.
 ///
 /// A heuristic, and deliberately the same one `registrableDomain` in
-/// `extension/sessions.js` uses, so the domain the extension reads cookies for
+/// `extension/src/sessions.js` uses, so the domain the extension reads cookies for
 /// is the domain this side accepts: the last two labels, or the last three
 /// when the second-to-last is one of the generic second levels a country code
 /// puts under itself (`co.uk`, `com.tr`, `ac.jp`). A full public suffix list
@@ -223,7 +246,7 @@ pub fn registrable_domain(host: &str) -> Option<String> {
 /// are never an "other" site: YouTube and Google (whose sign-in is the YouTube
 /// switch's), and TikTok. Compared with the name before the suffix, so
 /// `google.com.tr` and `youtube.de` are caught as well as the `.com`s.
-const OWN_SWITCH_NAMES: [&str; 9] = [
+const OWN_SWITCH_NAMES: [&str; 14] = [
     "youtube",
     "youtu",
     "youtube-nocookie",
@@ -233,6 +256,11 @@ const OWN_SWITCH_NAMES: [&str; 9] = [
     "tiktok",
     "tiktokv",
     "tiktokcdn",
+    "reddit",
+    "redd",
+    "x",
+    "twitter",
+    "twimg",
 ];
 
 /// Whether `domain` may name the site of an `other` push: a registrable domain
@@ -359,6 +387,16 @@ pub struct Download {
     pub user_agent: Option<String>,
     #[serde(default)]
     pub thumbnail: Option<String>,
+    /// What the page's player was answered, for a stream whose playlists
+    /// cannot be asked for again.
+    #[serde(default)]
+    pub playlists: Vec<CapturedPlaylist>,
+    /// Subtitles the page's player loaded, rebuilt from what the browser read.
+    #[serde(default)]
+    pub subtitles: Vec<CapturedSubtitle>,
+    /// The file the picked element showed, for a post the app cannot read.
+    #[serde(default)]
+    pub fallback: Option<String>,
 }
 
 /// Who is speaking. Present on every request so the host can bind, and check,
@@ -406,6 +444,11 @@ pub struct Push {
     /// that site's stored session on a signed-out push rather than keeping a
     /// jar that has outlived its sign-in.
     pub signed_in: bool,
+    /// The user turned this site's switch on in the popup just now. A site
+    /// whose session was removed in the app is taken again only on such a
+    /// push; the pushes nobody pressed anything for are not stored for it.
+    #[serde(default)]
+    pub resume: bool,
     /// A masked hint at the account, for the app to show. Never an exact
     /// address the user did not ask to have displayed.
     #[serde(default)]
@@ -566,6 +609,15 @@ pub struct HostStatus {
     /// old it is, never what it holds.
     #[serde(default)]
     pub tiktok_session: SessionState,
+    #[serde(default)]
+    pub reddit_session: SessionState,
+    #[serde(default)]
+    pub x_session: SessionState,
+    /// The sites whose session was removed in the app. The popup turns their
+    /// switches off when it sees one here, and the host stores nothing more
+    /// for them until a switch is turned on again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forgotten: Vec<Site>,
     /// The other-site session: `fresh` for the hour after İndir lent one,
     /// `none` otherwise. It is never `stale` -- a lapsed one is deleted, not
     /// kept to explain anything.
@@ -577,6 +629,11 @@ pub struct HostStatus {
     /// unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_domain: Option<String>,
+    /// The version of the unpacked extension the app keeps in its data
+    /// folder. An unpacked copy running an older one reloads itself, which
+    /// picks the new files up when it was loaded from there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_on_disk: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -685,8 +742,12 @@ mod tests {
             can_download: true,
             sites: vec![],
             tiktok_session: SessionState::None,
+            reddit_session: SessionState::None,
+            x_session: SessionState::None,
+            forgotten: vec![],
             other_session: SessionState::None,
             other_domain: None,
+            extension_on_disk: None,
         }
     }
 
@@ -800,7 +861,10 @@ mod tests {
             ..status()
         };
         let text = serde_json::to_value(&current).unwrap();
-        assert_eq!(text["sites"], serde_json::json!(["youtube", "tiktok", "other"]));
+        assert_eq!(text["sites"], serde_json::json!(["youtube", "tiktok", "reddit", "x", "other"]));
+        assert_eq!(text["redditSession"], "none");
+        assert_eq!(text["xSession"], "none");
+        assert!(text.get("forgotten").is_none(), "nothing removed, no field");
         assert_eq!(text["tiktokSession"], "none");
         assert_eq!(text["otherSession"], "none");
         // No site to name, so no field: an older popup sees nothing new.
@@ -813,6 +877,13 @@ mod tests {
         let text = serde_json::to_value(&lending).unwrap();
         assert_eq!(text["otherSession"], "fresh");
         assert_eq!(text["otherDomain"], "instagram.com");
+
+        assert!(text.get("extensionOnDisk").is_none());
+        let kept = HostStatus {
+            extension_on_disk: Some("3.1.1".into()),
+            ..status()
+        };
+        assert_eq!(serde_json::to_value(&kept).unwrap()["extensionOnDisk"], "3.1.1");
 
         // A status from a host older than the list still reads, as one that
         // stores YouTube's session alone.
@@ -849,9 +920,14 @@ mod tests {
         assert_eq!(push.domain.as_deref(), Some("instagram.com"));
         assert_eq!(push.check_other(), Ok(()));
 
-        for kept in ["x.com", "facebook.com", "bbc.co.uk", "trendyol.com.tr", "vimeo.com", "xn--80ak6aa92e.com"] {
+        for kept in ["dailymotion.com", "facebook.com", "bbc.co.uk", "trendyol.com.tr", "vimeo.com", "xn--80ak6aa92e.com"] {
             let push = other_push(serde_json::json!({ "domain": kept }));
             assert_eq!(push.check_other(), Ok(()), "{kept}");
+        }
+        // Reddit and X have switches of their own.
+        for own in ["reddit.com", "x.com", "twitter.com"] {
+            let push = other_push(serde_json::json!({ "domain": own }));
+            assert!(push.check_other().is_err(), "{own}");
         }
     }
 

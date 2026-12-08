@@ -16,8 +16,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrowserLinkCard, useBridgeStatus } from '@/components/settings/BrowserLinkCard';
+import { PhoneSessionsCard } from '@/components/settings/PhoneSessionsCard';
 import { HotkeyRecorder } from '@/components/settings/HotkeyRecorder';
 import { ToolCard } from '@/components/settings/ToolCard';
+import { UiStylePicker } from '@/components/settings/UiStylePicker';
 import { Button } from '@/components/ui/Button';
 import { Dropdown } from '@/components/ui/Dropdown';
 import { InlineNotice } from '@/components/ui/InlineNotice';
@@ -30,11 +32,11 @@ import { Slider } from '@/components/ui/Slider';
 import { TextInput } from '@/components/ui/TextInput';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { useMomentary } from '@/hooks/useMomentary';
-import { LANGUAGES, useTranslation } from '@/i18n';
+import { LANGUAGES, translate, useTranslation } from '@/i18n';
 import type { TranslationKey } from '@/i18n';
 import { cn } from '@/lib/cn';
-import { decodeQuality, encodeQuality } from '@/lib/downloadOptions';
-import { formatBytes, truncateMiddle } from '@/lib/format';
+import { containersFor, decodeQuality, encodeQuality, fitContainer } from '@/lib/downloadOptions';
+import { formatBytes, formatSpeed, truncateMiddle } from '@/lib/format';
 import { SPRING, T } from '@/lib/motion';
 import { IS_MOBILE } from '@/lib/platform';
 import * as ipc from '@/services/ipc';
@@ -44,7 +46,9 @@ import type {
   CacheStats,
   DownloadMode,
   HotkeyAction,
+  QualityPreference,
   LanguageCode,
+  LyricsMode,
   Settings,
   ThemePreference,
   ToolKind,
@@ -83,7 +87,7 @@ const ALL_SECTIONS: {
   {
     id: 'connection',
     label: 'settings.connection',
-    summary: 'settings.connectionSummary',
+    summary: IS_MOBILE ? 'settings.connectionSummaryMobile' : 'settings.connectionSummary',
     icon: Link2,
   },
   {
@@ -109,6 +113,22 @@ const DEFAULT_HOTKEYS: Record<HotkeyAction, string> = {
   openHistory: 'Ctrl+Shift+H',
   openSettings: 'Ctrl+,',
 };
+
+/**
+ * A default quality that belongs to the default type: a height means nothing
+ * for audio, nor a bitrate for video, and Auto -- the best picture that needs
+ * no merge -- is a video choice.
+ */
+function fitDefaultQuality(quality: QualityPreference, mode: DownloadMode): QualityPreference {
+  if (mode === 'audio' && (quality.type === 'maxHeight' || quality.type === 'auto')) {
+    return { type: 'best' };
+  }
+  if (mode === 'video' && quality.type === 'audioBitrate') return { type: 'best' };
+  return quality;
+}
+
+const VIDEO_HEIGHTS = [2160, 1440, 1080, 720, 480, 360];
+const AUDIO_BITRATES = [320, 256, 192, 128];
 
 /** A control's width beside its label on the desktop; a phone gives it the row. */
 function controlWidth(desktop: string): string {
@@ -157,9 +177,9 @@ export function SettingsPage({ settings, section: openSection, onSectionChange }
         // published listing decides what the section OFFERS, not whether it
         // exists: hiding it outright would also hide a link that is already
         // working, which is the state every install is in before the listing
-        // is approved.
+        // is approved. The phone's takes sessions from the desktop.
         if (candidate.id === 'connection') {
-          return !IS_MOBILE && link != null && link.supported;
+          return IS_MOBILE || (link != null && link.supported);
         }
         return true;
       }),
@@ -187,8 +207,19 @@ export function SettingsPage({ settings, section: openSection, onSectionChange }
     >
       {section === 'general' && <GeneralSection settings={settings} update={update} />}
       {section === 'downloads' && <DownloadsSection settings={settings} update={update} />}
-      {section === 'connection' && (
+      {section === 'connection' && IS_MOBILE && <PhoneSessionsCard initialStatus={link} />}
+      {section === 'connection' && !IS_MOBILE && (
         <BrowserLinkCard settings={settings} update={update} initialStatus={link} />
+      )}
+      {section === 'connection' && (
+        <SettingGroup>
+          <ToggleRow
+            title={t('settings.sessionFirst')}
+            description={t('settings.sessionFirstHint')}
+            checked={settings.sessionFirst === true}
+            onChange={(value) => void update({ sessionFirst: value })}
+          />
+        </SettingGroup>
       )}
       {section === 'appearance' && <AppearanceSection settings={settings} update={update} />}
       {section === 'performance' && <PerformanceSection settings={settings} update={update} />}
@@ -325,7 +356,9 @@ export function SettingsPage({ settings, section: openSection, onSectionChange }
                     layoutId="settings-active"
                     transition={SPRING.glide}
                     className="absolute inset-0 rounded-[8px] bg-fill-active"
-                  />
+                  >
+                    <span className="brand-track absolute left-0 top-1/2 h-3.5 w-[3px] -translate-y-1/2 rounded-r-full" />
+                  </motion.span>
                 )}
                 <span className="relative z-10 truncate">{t(candidate.label)}</span>
               </button>
@@ -375,6 +408,24 @@ function GeneralSection({ settings, update }: { settings: Settings; update: Upda
           description={t('settings.clipboardHint')}
           checked={settings.clipboardMonitoring}
           onChange={(value) => void update({ clipboardMonitoring: value })}
+        />
+        <ToggleRow
+          title={t('settings.autoUpdate')}
+          description={t(IS_MOBILE ? 'settings.autoUpdateHintMobile' : 'settings.autoUpdateHint')}
+          checked={settings.autoUpdate}
+          onChange={(value) => void update({ autoUpdate: value })}
+        />
+        <ToggleRow
+          title={t('settings.resumeOnLaunch')}
+          description={t('settings.resumeOnLaunchHint')}
+          checked={settings.resumeOnLaunch === true}
+          onChange={(value) => void update({ resumeOnLaunch: value })}
+        />
+        <ToggleRow
+          title={t(IS_MOBILE ? 'settings.quickDownloadMobile' : 'settings.quickDownload')}
+          description={t(IS_MOBILE ? 'settings.quickDownloadHintMobile' : 'settings.quickDownloadHint')}
+          checked={settings.quickDownload === true}
+          onChange={(value) => void update({ quickDownload: value })}
         />
       </SettingGroup>
 
@@ -469,7 +520,17 @@ function DownloadsSection({ settings, update }: { settings: Settings; update: Up
                   { value: 'video', label: t('options.modeVideo') },
                   { value: 'audio', label: t('options.modeAudio') },
                 ]}
-                onChange={(mode) => void update({ defaultMode: mode as DownloadMode })}
+                // The quality and the container are chosen for a kind of file,
+                // so they follow the type: an MP4 container or a 1080p ceiling
+                // kept for audio used to be applied to every song.
+                onChange={(value) => {
+                  const mode = value as DownloadMode;
+                  void update({
+                    defaultMode: mode,
+                    defaultQuality: fitDefaultQuality(settings.defaultQuality, mode),
+                    defaultContainer: fitContainer(settings.defaultContainer, mode),
+                  });
+                }}
                 size="sm"
               />
             </div>
@@ -482,17 +543,19 @@ function DownloadsSection({ settings, update }: { settings: Settings; update: Up
           control={
             <div className={controlWidth('w-[200px]')}>
               <Dropdown
-                value={encodeQuality(settings.defaultQuality)}
-                options={[
-                  { value: 'best', label: t('options.qualityBest') },
-                  { value: 'auto', label: t('options.qualityAuto') },
-                  { value: 'h:2160', label: '2160p' },
-                  { value: 'h:1440', label: '1440p' },
-                  { value: 'h:1080', label: '1080p' },
-                  { value: 'h:720', label: '720p' },
-                  { value: 'h:480', label: '480p' },
-                  { value: 'h:360', label: '360p' },
-                ]}
+                value={encodeQuality(fitDefaultQuality(settings.defaultQuality, settings.defaultMode))}
+                options={
+                  settings.defaultMode === 'audio'
+                    ? [
+                        { value: 'best', label: t('options.audioBest') },
+                        ...AUDIO_BITRATES.map((kbps) => ({ value: `a:${kbps}`, label: `${kbps} kbps` })),
+                      ]
+                    : [
+                        { value: 'best', label: t('options.qualityBest') },
+                        { value: 'auto', label: t('options.qualityAuto') },
+                        ...VIDEO_HEIGHTS.map((height) => ({ value: `h:${height}`, label: `${height}p` })),
+                      ]
+                }
                 onChange={(key) => void update({ defaultQuality: decodeQuality(key) })}
               />
             </div>
@@ -505,12 +568,13 @@ function DownloadsSection({ settings, update }: { settings: Settings; update: Up
           control={
             <div className={controlWidth('w-[200px]')}>
               <Dropdown
-                value={settings.defaultContainer ?? ''}
+                value={fitContainer(settings.defaultContainer, settings.defaultMode) ?? ''}
                 options={[
                   { value: '', label: t('settings.containerKeep') },
-                  { value: 'mp4', label: 'MP4' },
-                  { value: 'mkv', label: 'MKV' },
-                  { value: 'webm', label: 'WEBM' },
+                  ...containersFor(settings.defaultMode).map((container) => ({
+                    value: container,
+                    label: container.toUpperCase(),
+                  })),
                 ]}
                 onChange={(value) => void update({ defaultContainer: value || null })}
               />
@@ -533,6 +597,134 @@ function DownloadsSection({ settings, update }: { settings: Settings; update: Up
               />
             </div>
           }
+        />
+
+        <SettingRow
+          title={t('settings.connections')}
+          description={
+            // Low resource mode holds every download to two, whatever this
+            // says; the row says so rather than show a number that is not used.
+            settings.lowResourceMode
+              ? `${t('settings.connectionsHint')} ${t('settings.connectionsCapped')}`
+              : t('settings.connectionsHint')
+          }
+          stacked={IS_MOBILE}
+          control={
+            <div className={controlWidth('w-[180px]')}>
+              <Slider
+                value={settings.connectionsPerDownload}
+                min={1}
+                max={32}
+                onChange={(value) => void update({ connectionsPerDownload: value })}
+                formatValue={(value) => String(value)}
+              />
+            </div>
+          }
+        />
+
+        <HostLimitsRow />
+
+        <SettingRow
+          title={t('settings.speedLimit')}
+          description={t('settings.speedLimitHint')}
+          stacked={IS_MOBILE}
+          control={
+            <div className={controlWidth('w-[200px]')}>
+              <Dropdown
+                value={String(settings.speedLimitKb)}
+                options={speedLimitOptions(settings.speedLimitKb)}
+                onChange={(value) => void update({ speedLimitKb: Number(value) })}
+              />
+            </div>
+          }
+        />
+
+        <ToggleRow
+          title={t('settings.schedule')}
+          description={t('settings.scheduleHint')}
+          checked={settings.scheduleEnabled}
+          onChange={(checked) => void update({ scheduleEnabled: checked })}
+        />
+
+        {settings.scheduleEnabled && (
+          <SettingRow
+            title={t('settings.scheduleHours')}
+            stacked={IS_MOBILE}
+            control={
+              <div className={cn('flex items-center gap-2', controlWidth('w-[240px]'))}>
+                <TextInput
+                  type="time"
+                  value={settings.scheduleStart}
+                  onChange={(event) => {
+                    // A time being typed reads as empty until it is whole.
+                    if (event.target.value) void update({ scheduleStart: event.target.value });
+                  }}
+                  aria-label={t('settings.scheduleStart')}
+                />
+                <span className="text-fg-muted" aria-hidden="true">
+                  –
+                </span>
+                <TextInput
+                  type="time"
+                  value={settings.scheduleEnd}
+                  onChange={(event) => {
+                    if (event.target.value) void update({ scheduleEnd: event.target.value });
+                  }}
+                  aria-label={t('settings.scheduleEnd')}
+                />
+              </div>
+            }
+          />
+        )}
+
+        <ToggleRow
+          title={t('settings.embedMetadata')}
+          description={t('settings.embedMetadataHint')}
+          checked={settings.embedMetadata}
+          onChange={(checked) => void update({ embedMetadata: checked })}
+        />
+
+        {IS_MOBILE && (
+          <ToggleRow
+            title={t('settings.wifiOnly')}
+            description={t('settings.wifiOnlyHint')}
+            checked={settings.wifiOnly === true}
+            onChange={(checked) => void update({ wifiOnly: checked })}
+          />
+        )}
+
+        <ToggleRow
+          title={t('settings.skipSponsors')}
+          description={t('settings.skipSponsorsHint')}
+          checked={settings.skipSponsors === true}
+          onChange={(checked) => void update({ skipSponsors: checked })}
+        />
+
+        <SettingRow
+          title={t('settings.lyrics')}
+          description={t('settings.lyricsHint')}
+          stacked={IS_MOBILE}
+          control={
+            <div className={controlWidth('w-[220px]')}>
+              <Dropdown
+                value={settings.lyrics ?? 'off'}
+                options={[
+                  { value: 'off', label: t('settings.lyricsOff') },
+                  { value: 'embed', label: t('settings.lyricsEmbed') },
+                  { value: 'file', label: t('settings.lyricsFile') },
+                  { value: 'both', label: t('settings.lyricsBoth') },
+                ]}
+                onChange={(value) => void update({ lyrics: value as LyricsMode })}
+              />
+            </div>
+          }
+        />
+
+        <ToggleRow
+          title={t('settings.saveCover')}
+          description={t('settings.saveCoverHint')}
+          checked={settings.saveCover === true}
+          onChange={(checked) => void update({ saveCover: checked })}
         />
 
         <SettingRow
@@ -571,66 +763,230 @@ function DownloadsSection({ settings, update }: { settings: Settings; update: Up
           }
         />
       </SettingGroup>
+
+      <SettingGroup title={t('settings.subscriptions')}>
+        <SettingRow
+          title={t('settings.subscriptionInterval')}
+          description={t(IS_MOBILE ? 'settings.subscriptionIntervalHintMobile' : 'settings.subscriptionIntervalHint')}
+          stacked={IS_MOBILE}
+          control={
+            <Dropdown
+              className={IS_MOBILE ? 'w-full' : 'w-[170px]'}
+              value={String(settings.subscriptionIntervalHours ?? 6)}
+              options={[1, 3, 6, 12, 24].map((hours) => ({
+                value: String(hours),
+                label: t('settings.subscriptionEvery', { n: hours }),
+              }))}
+              onChange={(value) => void update({ subscriptionIntervalHours: Number(value) })}
+            />
+          }
+        />
+        <ToggleRow
+          title={t('settings.subscriptionAuto')}
+          description={t('settings.subscriptionAutoHint')}
+          checked={settings.subscriptionAutoDownload !== false}
+          onChange={(checked) => void update({ subscriptionAutoDownload: checked })}
+        />
+        <ToggleRow
+          title={t('settings.subscriptionNotify')}
+          checked={settings.subscriptionNotify !== false}
+          onChange={(checked) => void update({ subscriptionNotify: checked })}
+        />
+      </SettingGroup>
+
+      <SubtitleSitesGroup settings={settings} update={update} />
     </>
   );
 }
 
-function AppearanceSection({ settings, update }: { settings: Settings; update: UpdateFn }) {
+type SiteField = 'opensubtitlesApiKey' | 'opensubtitlesUsername' | 'opensubtitlesPassword' | 'subdlApiKey';
+
+/** The subtitle sites' keys, saved as each field is left rather than as it is typed. */
+function SubtitleSitesGroup({ settings, update }: { settings: Settings; update: UpdateFn }) {
   const { t } = useTranslation();
+  const field = (key: SiteField, title: TranslationKey, hint: TranslationKey | null, secret: boolean) => (
+    <SettingRow
+      title={t(title)}
+      description={hint ? t(hint) : undefined}
+      stacked={IS_MOBILE}
+      control={
+        <div className={controlWidth('w-[260px]')}>
+          <SiteInput
+            value={settings[key] ?? ''}
+            secret={secret}
+            label={t(title)}
+            onCommit={(value) => void update({ [key]: value.trim() })}
+          />
+        </div>
+      }
+    />
+  );
 
   return (
-    <SettingGroup>
-      {/* The only place the theme is switched, so it leads the section and
-          says in so many words that light and dark are what it chooses between. */}
-      <SettingRow
-        title={t('settings.theme')}
-        description={t('settings.themeHint')}
-        stacked={IS_MOBILE}
-        control={
-          <div className={controlWidth('w-[240px]')}>
-            <Segmented
-              value={settings.theme}
-              options={[
-                { value: 'system', label: t('settings.themeSystem') },
-                { value: 'light', label: t('settings.themeLight') },
-                { value: 'dark', label: t('settings.themeDark') },
-              ]}
-              onChange={(theme) => void update({ theme: theme as ThemePreference })}
-              size="sm"
-            />
-          </div>
-        }
-      />
-      <SettingRow
-        title={t('settings.language')}
-        stacked={IS_MOBILE}
-        control={
-          <div className={controlWidth('w-[180px]')}>
-            <Dropdown
-              value={settings.language}
-              options={LANGUAGES.map((entry) => ({ value: entry.code, label: entry.label }))}
-              onChange={(language) => void update({ language: language as LanguageCode })}
-            />
-          </div>
-        }
-      />
-      <ToggleRow
-        title={t('settings.reduceMotion')}
-        description={t('settings.reduceMotionHint')}
-        checked={settings.reduceMotion}
-        onChange={(value) => void update({ reduceMotion: value })}
-      />
-      {/* On a phone only low resource mode takes the glow away (see App), so
-          the switch would have nothing to switch there. */}
-      {!IS_MOBILE && (
-        <ToggleRow
-          title={t('settings.animatedBackground')}
-          description={t('settings.animatedBackgroundHint')}
-          checked={settings.showAnimatedBackground}
-          onChange={(value) => void update({ showAnimatedBackground: value })}
-        />
-      )}
+    <SettingGroup title={t('settings.subtitleSites')} description={t('settings.subtitleSitesHint')}>
+      {field('opensubtitlesApiKey', 'settings.opensubtitlesKey', 'settings.opensubtitlesKeyHint', true)}
+      {field('opensubtitlesUsername', 'settings.opensubtitlesUser', 'settings.opensubtitlesAccountHint', false)}
+      {field('opensubtitlesPassword', 'settings.opensubtitlesPassword', null, true)}
+      {field('subdlApiKey', 'settings.subdlKey', 'settings.subdlKeyHint', true)}
     </SettingGroup>
+  );
+}
+
+function SiteInput({
+  value,
+  secret,
+  label,
+  onCommit,
+}: {
+  value: string;
+  secret: boolean;
+  label: string;
+  onCommit: (value: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value]);
+  return (
+    <TextInput
+      type={secret ? 'password' : 'text'}
+      value={draft}
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={() => {
+        if (draft !== value) onCommit(draft);
+      }}
+      autoComplete="off"
+      spellCheck={false}
+      aria-label={label}
+    />
+  );
+}
+
+/** Shown only once a host has turned connections away, and until that is reset. */
+function HostLimitsRow() {
+  const { t } = useTranslation();
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    ipc.hostLimitCount().then(setCount).catch(() => {});
+  }, []);
+  if (count === 0) return null;
+
+  return (
+    <SettingRow
+      title={t('settings.hostLimits')}
+      description={t('settings.hostLimitsHint', { n: count })}
+      control={
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            setCount(0);
+            void ipc.forgetHostLimits();
+          }}
+        >
+          {t('settings.hostLimitsReset')}
+        </Button>
+      }
+    />
+  );
+}
+
+const SPEED_LIMITS_KB = [256, 512, 1024, 2048, 5120, 10240, 20480, 51200, 102400];
+
+/** The limits on offer, plus the current one if it was set some other way. */
+function speedLimitOptions(current: number) {
+  const limits = [...new Set([...SPEED_LIMITS_KB, current])].filter((kb) => kb > 0).sort((a, b) => a - b);
+  return [
+    { value: '0', label: translate('settings.speedLimitOff') },
+    ...limits.map((kb) => ({ value: String(kb), label: formatSpeed(kb * 1024) })),
+  ];
+}
+
+function AppearanceSection({ settings, update }: { settings: Settings; update: UpdateFn }) {
+  const { t } = useTranslation();
+  const uiStyle = settings.uiStyle ?? 'standard';
+
+  return (
+    <div className="space-y-6">
+      {IS_MOBILE && (
+        <SettingGroup title={t('settings.uiStyle')}>
+          <div className="px-4 py-3.5">
+            <UiStylePicker
+              value={uiStyle}
+              brandAccent={Boolean(settings.uiStyleBrandAccent)}
+              onChange={(next) => void update({ uiStyle: next })}
+            />
+          </div>
+          {uiStyle !== 'standard' && (
+            <ToggleRow
+              title={t('settings.uiStyleBrandAccent')}
+              description={t('settings.uiStyleBrandAccentHint')}
+              checked={Boolean(settings.uiStyleBrandAccent)}
+              onChange={(value) => void update({ uiStyleBrandAccent: value })}
+            />
+          )}
+        </SettingGroup>
+      )}
+
+      <SettingGroup>
+        {/* The only place the theme is switched, so it leads the section and
+            says in so many words that light and dark are what it chooses between. */}
+        <SettingRow
+          title={t('settings.theme')}
+          description={t('settings.themeHint')}
+          stacked={IS_MOBILE}
+          control={
+            <div className={controlWidth('w-[240px]')}>
+              <Segmented
+                value={settings.theme}
+                options={[
+                  { value: 'system', label: t('settings.themeSystem') },
+                  { value: 'light', label: t('settings.themeLight') },
+                  { value: 'dark', label: t('settings.themeDark') },
+                ]}
+                onChange={(theme) => void update({ theme: theme as ThemePreference })}
+                size="sm"
+              />
+            </div>
+          }
+        />
+        {IS_MOBILE && (
+          <ToggleRow
+            title={t('settings.amoledDark')}
+            description={t('settings.amoledDarkHint')}
+            checked={Boolean(settings.amoledDark)}
+            onChange={(value) => void update({ amoledDark: value })}
+          />
+        )}
+        <SettingRow
+          title={t('settings.language')}
+          stacked={IS_MOBILE}
+          control={
+            <div className={controlWidth('w-[180px]')}>
+              <Dropdown
+                value={settings.language}
+                options={LANGUAGES.map((entry) => ({ value: entry.code, label: entry.label }))}
+                onChange={(language) => void update({ language: language as LanguageCode })}
+              />
+            </div>
+          }
+        />
+        <ToggleRow
+          title={t('settings.reduceMotion')}
+          description={t('settings.reduceMotionHint')}
+          checked={settings.reduceMotion}
+          onChange={(value) => void update({ reduceMotion: value })}
+        />
+        {/* On a phone only low resource mode takes the glow away (see App), so
+            the switch would have nothing to switch there. */}
+        {!IS_MOBILE && (
+          <ToggleRow
+            title={t('settings.animatedBackground')}
+            description={t('settings.animatedBackgroundHint')}
+            checked={settings.showAnimatedBackground}
+            onChange={(value) => void update({ showAnimatedBackground: value })}
+          />
+        )}
+      </SettingGroup>
+    </div>
   );
 }
 
@@ -734,9 +1090,18 @@ function ShortcutsSection({ settings, update }: { settings: Settings; update: Up
   const { t } = useTranslation();
   const actions = Object.keys(DEFAULT_HOTKEYS) as HotkeyAction[];
 
+  // Another action holding the combination, by name. The action being
+  // recorded is left out: pressing its own keys again is not a clash with
+  // itself. Compared as the shortcut is matched, so "ctrl+d" and "Ctrl+D"
+  // are the same keys.
   const findConflict = useCallback(
-    (accelerator: string) => {
-      const clash = actions.find((action) => settings.hotkeys[action] === accelerator);
+    (accelerator: string, own: HotkeyAction) => {
+      const wanted = accelerator.toLowerCase();
+      const clash = actions.find(
+        (action) =>
+          action !== own &&
+          (settings.hotkeys[action] ?? DEFAULT_HOTKEYS[action]).toLowerCase() === wanted,
+      );
       return clash ? t(`hotkey.${clash}` as TranslationKey) : null;
     },
     [actions, settings.hotkeys, t],
@@ -752,7 +1117,7 @@ function ShortcutsSection({ settings, update }: { settings: Settings; update: Up
             <HotkeyRecorder
               value={settings.hotkeys[action] ?? DEFAULT_HOTKEYS[action]}
               defaultValue={DEFAULT_HOTKEYS[action]}
-              findConflict={findConflict}
+              findConflict={(accelerator) => findConflict(accelerator, action)}
               onChange={(accelerator) =>
                 void update({ hotkeys: { ...settings.hotkeys, [action]: accelerator } })
               }
@@ -760,6 +1125,12 @@ function ShortcutsSection({ settings, update }: { settings: Settings; update: Up
           }
         />
       ))}
+      {/* Fixed rather than recorded: the numbers are the sidebar's order. */}
+      <SettingRow
+        title={t('settings.placeShortcuts')}
+        description={t('settings.placeShortcutsHint')}
+        control={<span className="kbd h-8 px-3 text-[12.5px] leading-8">Ctrl + 1 … 7</span>}
+      />
     </SettingGroup>
   );
 }

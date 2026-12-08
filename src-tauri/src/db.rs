@@ -4,6 +4,7 @@
 //! (every statement here is sub-millisecond), and runs in WAL mode so a write
 //! never blocks the UI thread's reads.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -26,6 +27,8 @@ impl Database {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // The browser bridge reads this file from its own process.
+        conn.busy_timeout(Duration::from_millis(3000))?;
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -34,7 +37,7 @@ impl Database {
         Ok(db)
     }
 
-    fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn
             .lock()
             .map_err(|_| AppError::Database("database lock was poisoned".into()))
@@ -80,6 +83,10 @@ impl Database {
             )?;
         }
 
+        // Made where missing, whatever the version: they came after it.
+        conn.execute_batch(crate::subscriptions::TABLES)?;
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_downloads_url ON downloads (url);")?;
+
         if version != SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -118,11 +125,16 @@ impl Database {
     // -- history -----------------------------------------------------------
 
     pub fn history_insert(&self, entry: &HistoryEntry) -> AppResult<i64> {
-        let request_json = entry
-            .request
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
+        // Their segment addresses expire long before anyone reads the history,
+        // and a film's playlists are megabytes on every row.
+        let request = entry.request.clone().map(|mut request| {
+            if let Some(source) = request.source.as_mut() {
+                source.playlists.clear();
+                source.subtitles.clear();
+            }
+            request
+        });
+        let request_json = request.as_ref().map(serde_json::to_string).transpose()?;
         let conn = self.lock()?;
         conn.execute(
             "INSERT INTO downloads
@@ -147,35 +159,67 @@ impl Database {
     }
 
     pub fn history_list(&self, query: Option<&str>, limit: u32, offset: u32) -> AppResult<Vec<HistoryEntry>> {
-        let conn = self.lock()?;
-        let sql = if query.is_some() {
-            "SELECT id, url, title, platform, thumbnail_url, file_path, container,
-                    quality_label, file_size, created_at, status, request_json
-             FROM downloads
-             WHERE title LIKE ?1 OR url LIKE ?1
-             ORDER BY created_at DESC LIMIT ?2 OFFSET ?3"
-        } else {
-            "SELECT id, url, title, platform, thumbnail_url, file_path, container,
-                    quality_label, file_size, created_at, status, request_json
-             FROM downloads
-             ORDER BY created_at DESC LIMIT ?2 OFFSET ?3"
-        };
+        self.history_page(query, &HistoryFilter::default(), limit, offset)
+    }
 
-        let mut stmt = conn.prepare(sql)?;
-        let pattern = query.map(|q| format!("%{q}%")).unwrap_or_default();
-        let rows = stmt.query_map(params![pattern, limit, offset], |row| {
+    /// A page of the history: what matches `query` and `filter`, in the
+    /// filter's order.
+    pub fn history_page(
+        &self,
+        query: Option<&str>,
+        filter: &HistoryFilter,
+        limit: u32,
+        offset: u32,
+    ) -> AppResult<Vec<HistoryEntry>> {
+        let conn = self.lock()?;
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<String> = Vec::new();
+        if let Some(query) = query {
+            values.push(format!("%{}%", escape_like(query)));
+            clauses.push(format!(
+                "(title LIKE ?{0} ESCAPE '\\' OR url LIKE ?{0} ESCAPE '\\')",
+                values.len()
+            ));
+        }
+        if let Some(platform) = filter.platform {
+            values.push(platform_to_str(platform).to_string());
+            clauses.push(format!("platform = ?{}", values.len()));
+        }
+        // The container is the app's own word for the file, never the user's,
+        // so the lists go into the statement as they are.
+        let listed = |containers: &[&str]| {
+            containers.iter().map(|name| format!("'{name}'")).collect::<Vec<_>>().join(",")
+        };
+        match filter.kind {
+            Some(MediaKind::Audio) => clauses.push(format!("lower(container) IN ({})", listed(&AUDIO_CONTAINERS))),
+            Some(MediaKind::Image) => clauses.push(format!("lower(container) IN ({})", listed(&IMAGE_CONTAINERS))),
+            Some(MediaKind::Video) => clauses.push(format!(
+                "lower(container) NOT IN ({},{})",
+                listed(&AUDIO_CONTAINERS),
+                listed(&IMAGE_CONTAINERS)
+            )),
+            None => {}
+        }
+        let wanted = if clauses.is_empty() { String::new() } else { format!("WHERE {}", clauses.join(" AND ")) };
+        let order = if filter.oldest_first { "ASC" } else { "DESC" };
+        let sql = format!(
+            "SELECT id, url, title, platform, thumbnail_url, file_path, container,
+                    quality_label, file_size, created_at, status, request_json
+             FROM downloads {wanted}
+             ORDER BY created_at {order} LIMIT {limit} OFFSET {offset}"
+        );
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |row| {
             let request_json: Option<String> = row.get(11)?;
-            let file_path: String = row.get(5)?;
             Ok(HistoryEntry {
                 id: row.get(0)?,
                 url: row.get(1)?,
                 title: row.get(2)?,
                 platform: platform_from_str(&row.get::<_, String>(3)?),
                 thumbnail_url: row.get(4)?,
-                // Checked at read time: files get moved and deleted outside the
-                // app, so a stored flag would go stale immediately.
-                file_exists: Path::new(&file_path).exists(),
-                file_path,
+                file_exists: false,
+                file_path: row.get(5)?,
                 container: row.get(6)?,
                 quality_label: row.get(7)?,
                 file_size: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
@@ -185,8 +229,66 @@ impl Database {
                     .and_then(|json| serde_json::from_str::<DownloadRequest>(&json).ok()),
             })
         })?;
+        let mut entries = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
 
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        // Checked off the DB lock: files move outside the app, and sleeping/network drives can stall.
+        for entry in &mut entries {
+            entry.file_exists = Path::new(&entry.file_path).exists();
+        }
+        Ok(entries)
+    }
+
+    /// The sites the history holds something from, for the filter that
+    /// offers them.
+    pub fn history_platforms(&self) -> AppResult<Vec<PlatformId>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT DISTINCT platform FROM downloads ORDER BY platform")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut platforms = Vec::new();
+        for row in rows {
+            let platform = platform_from_str(&row?);
+            if !platforms.contains(&platform) {
+                platforms.push(platform);
+            }
+        }
+        Ok(platforms)
+    }
+
+    /// The newest finished file of each of `urls` that is still on disk, as
+    /// address, path and time. Files get moved and deleted outside the app, and
+    /// one that has gone is no reason not to download it again.
+    pub fn history_files(&self, urls: &[String]) -> AppResult<Vec<(String, String, i64)>> {
+        let conn = self.lock()?;
+        let mut candidates: Vec<(String, String, i64)> = Vec::new();
+        // SQLite takes only so many parameters to one statement.
+        for part in urls.chunks(500) {
+            let marks = vec!["?"; part.len()].join(",");
+            let sql = format!(
+                "SELECT url, file_path, created_at FROM downloads
+                 WHERE status = 'completed' AND url IN ({marks})
+                 ORDER BY created_at DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(part), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })?;
+            for row in rows {
+                candidates.push(row?);
+            }
+        }
+        drop(conn);
+
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for row in candidates {
+            if !seen.contains(&row.0) && Path::new(&row.1).exists() {
+                seen.insert(row.0.clone());
+                found.push(row);
+            }
+        }
+        Ok(found)
     }
 
     /// How many entries were recorded at or after `since` (ms since the epoch),
@@ -341,6 +443,40 @@ fn read_settings(conn: &Connection) -> rusqlite::Result<Settings> {
     };
     settings.sanitize();
     Ok(settings)
+}
+
+/// What a history entry is, told from the container it was saved in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaKind {
+    Video,
+    Audio,
+    Image,
+}
+
+const AUDIO_CONTAINERS: [&str; 13] =
+    ["mp3", "m4a", "aac", "wav", "flac", "opus", "ogg", "wma", "aiff", "alac", "ac3", "amr", "mka"];
+const IMAGE_CONTAINERS: [&str; 8] = ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic", "bmp"];
+
+/// Which of the history to list, and in what order.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryFilter {
+    pub kind: Option<MediaKind>,
+    pub platform: Option<PlatformId>,
+    pub oldest_first: bool,
+}
+
+/// `text` for a `LIKE ... ESCAPE '\'` pattern, matched literally.
+fn escape_like(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 pub fn platform_to_str(platform: PlatformId) -> &'static str {
@@ -508,6 +644,81 @@ mod tests {
             status: "completed".into(),
             request: None,
         }
+    }
+
+    #[test]
+    fn the_history_is_listed_by_kind_site_and_order() {
+        let dir = scratch("history-filter");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("library.db")).unwrap();
+        let rows = [
+            (10, "mp4", PlatformId::Youtube),
+            (20, "MP3", PlatformId::Youtube),
+            (30, "jpg", PlatformId::Tiktok),
+            (40, "mkv", PlatformId::Tiktok),
+        ];
+        for (at, container, platform) in rows {
+            let row = HistoryEntry { container: container.into(), platform, ..entry(at, "x") };
+            db.history_insert(&row).unwrap();
+        }
+        let times = |filter: HistoryFilter, query: Option<&str>| -> Vec<i64> {
+            db.history_page(query, &filter, 10, 0).unwrap().iter().map(|row| row.created_at).collect()
+        };
+        let of = |kind| HistoryFilter { kind: Some(kind), ..HistoryFilter::default() };
+
+        assert_eq!(times(HistoryFilter::default(), None), [40, 30, 20, 10]);
+        assert_eq!(times(of(MediaKind::Video), None), [40, 10]);
+        assert_eq!(times(of(MediaKind::Audio), None), [20], "whatever its case");
+        assert_eq!(times(of(MediaKind::Image), None), [30]);
+        let tiktok = HistoryFilter { platform: Some(PlatformId::Tiktok), oldest_first: true, ..HistoryFilter::default() };
+        assert_eq!(times(tiktok, None), [30, 40]);
+        let both = HistoryFilter { platform: Some(PlatformId::Youtube), ..of(MediaKind::Video) };
+        assert_eq!(times(both, Some("at 1")), [10]);
+        assert_eq!(db.history_platforms().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_search_matches_percent_and_underscore_as_written() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        for (at, title) in [(10, "video_01"), (20, "videoX01"), (30, "100% done"), (40, "100 done")] {
+            db.history_insert(&HistoryEntry { title: title.into(), ..entry(at, "x") }).unwrap();
+        }
+        let times = |query: &str| -> Vec<i64> {
+            db.history_page(Some(query), &HistoryFilter::default(), 10, 0)
+                .unwrap()
+                .iter()
+                .map(|row| row.created_at)
+                .collect()
+        };
+        assert_eq!(times("video_01"), [10]);
+        assert_eq!(times("100%"), [30]);
+    }
+
+    #[test]
+    fn a_link_is_known_by_its_newest_file_that_is_still_there() {
+        let dir = scratch("history-files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(&dir.join("library.db")).unwrap();
+        let kept = dir.join("kept.mp4");
+        let older = dir.join("older.mp4");
+        std::fs::write(&kept, b"x").unwrap();
+        std::fs::write(&older, b"x").unwrap();
+        let path = |file: &Path| file.to_string_lossy().into_owned();
+
+        let entry_for = |url: &str, created_at: i64, file: String, status: &str| HistoryEntry {
+            url: url.into(),
+            status: status.into(),
+            ..entry(created_at, &file)
+        };
+        let (a, b, c) = ("https://a.example/1", "https://a.example/2", "https://a.example/3");
+        db.history_insert(&entry_for(a, 10, path(&older), "completed")).unwrap();
+        db.history_insert(&entry_for(a, 20, path(&kept), "completed")).unwrap();
+        db.history_insert(&entry_for(b, 30, path(&dir.join("gone.mp4")), "completed")).unwrap();
+        db.history_insert(&entry_for(c, 40, path(&kept), "failed")).unwrap();
+
+        let urls = [a, b, c, "https://a.example/4"].map(str::to_string);
+        assert_eq!(db.history_files(&urls).unwrap(), vec![(a.to_string(), path(&kept), 20)]);
+        assert!(db.history_files(&[]).unwrap().is_empty());
     }
 
     #[test]

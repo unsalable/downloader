@@ -47,9 +47,16 @@
 //!
 //! Both processes write `state.json`, so every write is a write-then-rename and
 //! every read tolerates a torn or missing file by falling back to defaults.
+//!
+//! The phone has no extension; Send to phone moves the desktop's jars to it
+//! (`transfer`, `transfer_net`), into the same jars under the same rules.
+//! The phone adds `seal.key` (its stand-in for DPAPI) and
+//! `transfers-spent.json` (digests of codes it has taken) to the layout.
 
 pub mod handoff;
 pub mod protocol;
+pub mod transfer;
+pub mod transfer_net;
 
 mod cookies;
 mod state;
@@ -76,6 +83,17 @@ pub use store::CookieLease;
 /// desktop browser to link to, so the whole feature compiles out there.
 pub const fn supported() -> bool {
     cfg!(windows)
+}
+
+/// Windows from the browser, the phone from the desktop.
+pub const fn holds_sessions() -> bool {
+    cfg!(any(windows, target_os = "android"))
+}
+
+/// The phone has no switch: its sessions exist only because the user scanned
+/// for them, and Remove lets go.
+pub fn lending_on(settings: &Settings) -> bool {
+    holds_sessions() && (cfg!(target_os = "android") || settings.browser_link_enabled)
 }
 
 /// `%APPDATA%\UniversalDownloader\bridge`, created on first use.
@@ -124,7 +142,16 @@ impl Site {
         ) {
             return Some(Site::Youtube);
         }
-        (host == "tiktok.com" || host.ends_with(".tiktok.com")).then_some(Site::Tiktok)
+        let under = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+        if under("tiktok.com") {
+            Some(Site::Tiktok)
+        } else if under("reddit.com") || under("redd.it") {
+            Some(Site::Reddit)
+        } else if under("x.com") || under("twitter.com") {
+            Some(Site::X)
+        } else {
+            None
+        }
     }
 }
 
@@ -136,9 +163,7 @@ impl Site {
 /// lends is the extension's to say, one switch each, and a site it does not
 /// lend simply has no session here.
 pub fn available(settings: &Settings, site: Site) -> bool {
-    supported()
-        && settings.browser_link_enabled
-        && state::load().session_state(site) == SessionState::Fresh
+    lending_on(settings) && state::load().session_state(site) == SessionState::Fresh
 }
 
 /// Materialise `site`'s stored session as a `cookies.txt` for one engine run.
@@ -224,7 +249,7 @@ pub fn other_lease(settings: &Settings, url: &str, page_url: Option<&str>) -> Op
     // The switch first, before anything on disk is looked at: with it off --
     // as every test that runs the pipeline sets it -- nothing under `bridge/`
     // is so much as listed.
-    if !supported() || !settings.browser_link_enabled || !store::session_exists(Site::Other) {
+    if !lending_on(settings) || !store::session_exists(Site::Other) {
         return None;
     }
     let link = state::load();
@@ -234,7 +259,7 @@ pub fn other_lease(settings: &Settings, url: &str, page_url: Option<&str>) -> Op
         captured_at,
     });
     let now = chrono::Utc::now().timestamp();
-    if !lends_other(settings.browser_link_enabled, jar, url, page_url, now)
+    if !lends_other(lending_on(settings), jar, url, page_url, now)
         || store::refused_before(url, captured_at)
     {
         return None;
@@ -246,6 +271,55 @@ pub fn other_lease(settings: &Settings, url: &str, page_url: Option<&str>) -> Op
             None
         }
     }
+}
+
+/// The session a run reading `url` takes from its first attempt, if any: the
+/// site's own, for a site whose session is lent first (`Site::lent_first`, or
+/// every site with `session_first` on), or else the other-site session as
+/// `other_lease` decides.
+pub fn first_lease(settings: &Settings, url: &str, page_url: Option<&str>) -> Option<CookieLease> {
+    match Site::for_url(url) {
+        Some(site) if own_first(settings.session_first, site) => lease(settings, site),
+        _ => other_lease(settings, url, page_url),
+    }
+}
+
+/// Whether `site`'s own session goes to a run's first attempt.
+pub fn own_first(session_first: bool, site: Site) -> bool {
+    session_first || site.lent_first()
+}
+
+/// The other-site session as a `Cookie` header for a request of the app's own
+/// to `url`, by the same rules as `other_lease`, and with only the cookies
+/// whose domain `url`'s host is under: the header goes to that host alone.
+pub fn other_cookie_header(settings: &Settings, url: &str) -> Option<String> {
+    cookie_header(other_lease(settings, url, None)?, url)
+}
+
+/// `site`'s own session as a `Cookie` header for a request of the app's own
+/// to `url`, when the browser lends one, with only the cookies `url`'s host is
+/// under.
+pub fn site_cookie_header(settings: &Settings, site: Site, url: &str) -> Option<String> {
+    cookie_header(lease(settings, site)?, url)
+}
+
+fn cookie_header(lease: CookieLease, url: &str) -> Option<String> {
+    let host = reqwest::Url::parse(url).ok()?.host_str()?.to_ascii_lowercase();
+    let text = std::fs::read_to_string(lease.path()).ok()?;
+    let pairs: Vec<String> = cookies::read(&text)
+        .into_iter()
+        .filter(|cookie| protocol::under_domain(&host, cookie.domain.trim_start_matches('.')))
+        .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+/// Remove `site`'s session at the user's word, from the Connection page. The
+/// binding stays. The popup turns that site's switch off when it next hears
+/// from the app, and nothing of the site's is stored meanwhile.
+pub fn forget_session(site: Site) -> AppResult<()> {
+    store::forget(site)?;
+    state::mark_forgotten(site)
 }
 
 /// Remove lease files a crash left behind, and an other-site session whose
@@ -285,6 +359,8 @@ pub fn status(settings: &Settings, app_version: &str) -> BridgeStatus {
         session: link.session_state(Site::Youtube),
         tiktok_session: link.session_state(Site::Tiktok),
         tiktok_last_push_at: link.tiktok.last_push_at,
+        reddit_session: link.session_state(Site::Reddit),
+        x_session: link.session_state(Site::X),
         // The site is named only while its session is there to be lent.
         other_domain: (other_session == SessionState::Fresh)
             .then(|| link.other.domain.clone())
@@ -408,7 +484,7 @@ pub fn diagnostics(settings: &Settings, app_version: &str) -> String {
     let link = state::load();
     let mut out = String::new();
 
-    out.push_str("Universal Downloader -- browser link diagnostics\n");
+    out.push_str("UMD+ -- browser link diagnostics\n");
     out.push_str(&format!("app: {app_version}\n"));
     out.push_str(&format!("supported: {}\n", status.supported));
     out.push_str(&format!("enabled: {}\n", status.enabled));
@@ -446,6 +522,11 @@ pub fn diagnostics(settings: &Settings, app_version: &str) -> String {
     // TikTok's jar is described the same way and under its own name, so a
     // paste never leaves the reader guessing which site a count belongs to.
     out.push_str(&format!("tiktok session: {:?}\n", status.tiktok_session));
+    out.push_str(&format!("reddit session: {:?}\n", status.reddit_session));
+    out.push_str(&format!("x session: {:?}\n", status.x_session));
+    if !link.forgotten.is_empty() {
+        out.push_str(&format!("removed in the app: {:?}\n", link.forgotten));
+    }
     out.push_str(&format!(
         "tiktok last push: {}\n",
         status
@@ -510,6 +591,13 @@ pub const SENSITIVE_COOKIE_NAMES: &[&str] = &[
     "PREF",
     "sessionid",
     "sessionid_ss",
+    // Reddit's and X's sign-ins.
+    "reddit_session",
+    "token_v2",
+    "auth_token",
+    "ct0",
+    "kdt",
+    "twid",
     "sid_tt",
     "sid_guard",
     "uid_tt",
@@ -542,6 +630,15 @@ pub fn is_lease_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_first_lends_youtube_s_session_from_the_first_attempt_too() {
+        assert!(!own_first(false, Site::Youtube), "off, YouTube waits for a sign-in wall");
+        assert!(own_first(true, Site::Youtube));
+        for site in [Site::Tiktok, Site::Reddit, Site::X] {
+            assert!(own_first(false, site) && own_first(true, site), "{site:?}");
+        }
+    }
+
     use super::*;
 
     const NOW: i64 = 1_900_000_000;
@@ -572,9 +669,9 @@ mod tests {
     fn the_other_session_is_lent_by_the_page_a_link_came_from() {
         assert!(lends_other(
             true,
-            jar("reddit.com"),
-            "https://v.redd.it/abc123/HLSPlaylist.m3u8",
-            Some("https://www.reddit.com/r/videos/comments/1/a/"),
+            jar("instagram.com"),
+            "https://scontent.cdninstagram.com/v/a.mp4",
+            Some("https://www.instagram.com/reel/x/"),
             NOW,
         ));
         assert!(lends_other(

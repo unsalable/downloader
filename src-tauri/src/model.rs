@@ -206,9 +206,47 @@ pub struct MediaMetadata {
     #[serde(default)]
     pub items: Vec<GalleryItem>,
     /// What a song is, from the service it was shared from. Written into the
-    /// finished file as its tags.
-    #[serde(skip)]
+    /// finished file as its tags. Shown to the interface as `song`, and never
+    /// taken back from it.
+    #[serde(skip_deserializing, rename = "song", skip_serializing_if = "Option::is_none")]
     pub music: Option<MusicTags>,
+    /// A playlist or a channel, read as a list of links. `formats` is empty:
+    /// nothing is known of an item until its own download reads it, so the
+    /// choices made here are made for the whole list.
+    #[serde(default)]
+    pub listing: bool,
+    /// The list a link to one video also names, for the interface to offer.
+    #[serde(default)]
+    pub list_url: Option<String>,
+    /// The subtitles it offers.
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleTrack>,
+    /// What the source says of it for the finished file to carry. The
+    /// interface hears only how many chapters there are, which decides whether
+    /// a split by chapters is offered.
+    #[serde(skip_deserializing, rename = "chapterCount", serialize_with = "chapter_count")]
+    pub file_tags: FileTags,
+}
+
+fn chapter_count<S: serde::Serializer>(tags: &FileTags, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u32(tags.chapters.len() as u32)
+}
+
+/// A recording's credits and chapters, as the source gives them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileTags {
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    /// The song's own name, where the title is that of the upload.
+    pub track: Option<String>,
+    pub chapters: Vec<Chapter>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chapter {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub title: String,
 }
 
 impl MediaMetadata {
@@ -223,6 +261,20 @@ impl MediaMetadata {
     }
 }
 
+/// One language of subtitles a video offers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleTrack {
+    /// The source's own code, which is how the engine is asked for it.
+    pub language: String,
+    pub name: Option<String>,
+    /// Speech recognition or machine translation rather than a person.
+    pub automatic: bool,
+    /// Set when a page named the file: the app fetches it, not the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// One song of an album or playlist, as the interface lists it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +284,21 @@ pub struct TrackSummary {
     pub title: String,
     pub artists: String,
     pub duration_sec: Option<f64>,
+    /// Its own address, for an item that has one.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// A link the app has met before. See `commands::find_downloaded`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownLink {
+    pub url: String,
+    /// Waiting or running right now, rather than finished.
+    pub queued: bool,
+    /// The finished file, which is still there.
+    pub file_path: Option<String>,
+    pub downloaded_at: Option<i64>,
 }
 
 /// One item of a carousel or gallery, as the interface shows it to be picked
@@ -254,23 +321,75 @@ pub struct GalleryItem {
 }
 
 /// A song as the music service describes it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MusicTags {
     pub title: String,
     pub artists: Vec<String>,
     pub album: Option<String>,
     pub album_artist: Option<String>,
     pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
     /// `YYYY` or `YYYY-MM-DD`, as the service gives it.
     pub release_date: Option<String>,
     pub duration_sec: Option<f64>,
     pub cover_url: Option<String>,
+    pub isrc: Option<String>,
+    /// The record label.
+    pub label: Option<String>,
     /// The song's own page on the service.
     pub page_url: String,
     /// The album or playlist it was queued from, which names its folder.
     pub collection: Option<String>,
     /// Where its recording was found. `None` until it has been looked for.
     pub stream_page: Option<String>,
+    /// The recording at `stream_page`, as the search described it.
+    pub matched: Option<SongCandidate>,
+    /// Other recordings the search turned up, best first, to pick from when
+    /// the match is wrong.
+    pub candidates: Vec<SongCandidate>,
+    /// Looked for, and nothing good enough was found.
+    pub not_found: bool,
+}
+
+/// A recording on YouTube that may be a song.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SongCandidate {
+    pub url: String,
+    pub video_id: String,
+    pub title: String,
+    pub artists: String,
+    pub album: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub thumbnail_url: Option<String>,
+    pub kind: CandidateKind,
+    pub confidence: MatchConfidence,
+}
+
+/// What YouTube Music files a result as: the song itself, as the label
+/// published it, or an upload of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CandidateKind {
+    #[default]
+    Song,
+    Video,
+}
+
+/// How sure the app is that a recording is the song.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MatchConfidence {
+    /// Best of what was found, but nothing vouches for it.
+    #[default]
+    Guess,
+    /// The same name, artist and length.
+    Likely,
+    /// Found by the song's ISRC, or the same album as well.
+    Exact,
+    /// Chosen by the user.
+    Picked,
 }
 
 impl MusicTags {
@@ -329,10 +448,33 @@ pub struct DownloadRequest {
     /// `None` takes the original.
     #[serde(default)]
     pub audio_language: Option<String>,
+    /// The list it was queued from, which names the folder it lands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    /// The subtitles to fetch with a video. `None` fetches none. A language a
+    /// video does not have is passed over, which is how one choice can cover a
+    /// whole list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_language: Option<String>,
+    /// Subtitles picked from a subtitle site, fetched in place of the video's
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_subtitle: Option<ExternalSubtitle>,
+    /// Write them into the video rather than beside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embed_subtitles: bool,
+    /// Also write each chapter as a file of its own, in a folder beside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_chapters: bool,
     /// The page and headers a link was found with, when the browser extension
     /// handed it over. `None` for everything typed or pasted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceContext>,
+    /// How many connections this download may split a file over. `None` is
+    /// automatic: a few, and more only while they make it faster, up to the
+    /// setting. `Some(1)` keeps it to one; any other number is used as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connections: Option<u32>,
 }
 
 /// Where a link came from when the browser extension handed it over: the tab
@@ -354,6 +496,41 @@ pub struct SourceContext {
     pub origin: Option<String>,
     #[serde(default)]
     pub user_agent: Option<String>,
+    /// What the page's player was answered, where its playlists cannot be
+    /// asked for again. See [`crate::providers::captured`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<CapturedPlaylist>,
+    /// The file the browser itself was showing when a post was picked from a
+    /// page: the picture, or the video it played. Taken when the post cannot
+    /// be read or downloaded, with the headers above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_url: Option<String>,
+    /// Subtitles the page's player loaded, as the browser read them. Their
+    /// addresses may answer the player alone, so the text is the copy used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<CapturedSubtitle>,
+}
+
+/// One subtitle track as the browser loaded it for the page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedSubtitle {
+    pub url: String,
+    /// WebVTT.
+    pub text: String,
+    /// The track's `srclang`, unchecked.
+    #[serde(default)]
+    pub lang: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+/// One playlist as the browser received it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedPlaylist {
+    pub url: String,
+    pub text: String,
 }
 
 impl SourceContext {
@@ -437,6 +614,36 @@ pub struct DownloadProgress {
     pub stage_index: u32,
     pub stage_count: u32,
     pub resumable: bool,
+    /// The pieces of the file being fetched, for a transfer split over
+    /// several connections (`downloader::segmented`), in file order. Empty for
+    /// anything fetched over one connection or by the engine. Byte offsets are
+    /// into the stream of the current stage, not into the finished file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<SegmentProgress>,
+    /// How many pieces of a fragmented stream (HLS, DASH) the engine fetches
+    /// at once. `None` for anything else, whose connections `segments` shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragments_at_once: Option<u32>,
+    /// The line is down and the download is waiting for it: when it tries
+    /// again, in milliseconds since the epoch. `None` while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_for_network: Option<i64>,
+    /// The wait above is for Wi-Fi rather than for any line at all: the phone
+    /// is on mobile data and was asked not to download over it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting_for_wifi: bool,
+}
+
+/// One piece of a split transfer: `[start, end)` of the stream, of which the
+/// first `received` bytes are on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SegmentProgress {
+    pub start: u64,
+    pub end: u64,
+    pub received: u64,
+    /// A connection is filling it right now.
+    pub active: bool,
 }
 
 impl Default for DownloadProgress {
@@ -451,6 +658,10 @@ impl Default for DownloadProgress {
             stage_index: 1,
             stage_count: 1,
             resumable: false,
+            segments: Vec::new(),
+            fragments_at_once: None,
+            waiting_for_network: None,
+            waiting_for_wifi: false,
         }
     }
 }
@@ -681,6 +892,9 @@ pub struct BridgeStatus {
     /// above stays YouTube's alone.
     pub tiktok_session: crate::bridge::SessionState,
     pub tiktok_last_push_at: Option<i64>,
+    /// Reddit's and X's, lent by switches of their own as TikTok's is.
+    pub reddit_session: crate::bridge::SessionState,
+    pub x_session: crate::bridge::SessionState,
     /// The one other site İndir last lent a sign-in for: `fresh` for an hour
     /// after the press, `none` otherwise.
     pub other_session: crate::bridge::SessionState,
@@ -809,6 +1023,10 @@ pub struct ConvertOptions {
     pub fps: Option<f64>,
     /// Audio bitrate in kbps. `None` derives one from the source.
     pub audio_bitrate_kbps: Option<u32>,
+    /// The most a converted video may weigh, in megabytes. The bitrate and the
+    /// frame are worked out from it, in place of a quality. `None`: no limit.
+    #[serde(default)]
+    pub target_size_mb: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1003,6 +1221,17 @@ pub struct ExportOptions {
     /// Linear gain on that sound, on the same scale as `volume`.
     #[serde(default = "unity_gain")]
     pub sound_volume: f64,
+    /// Seconds the sound rises from silence at the start of the export, and
+    /// falls to it at the end. Only a sound-only export applies them.
+    #[serde(default)]
+    pub fade_in_sec: f64,
+    #[serde(default)]
+    pub fade_out_sec: f64,
+    /// Even the loudness out to a steady level (EBU R128, -16 LUFS), for a
+    /// recording that is quiet in one place and loud in another. Sound-only
+    /// exports only.
+    #[serde(default)]
+    pub normalize: bool,
 }
 
 fn unity_gain() -> f64 {
@@ -1029,6 +1258,9 @@ impl Default for ExportOptions {
             hardware: false,
             sound_path: None,
             sound_volume: unity_gain(),
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            normalize: false,
         }
     }
 }
@@ -1264,6 +1496,7 @@ mod tests {
             referer: None,
             origin: Some("https://player.example".into()),
             user_agent: Some("Mozilla/5.0".into()),
+            ..SourceContext::default()
         };
         assert_eq!(
             source.headers(),
@@ -1279,6 +1512,7 @@ mod tests {
             referer: Some("https://player.example/".into()),
             origin: Some("https://player.example\r\nCookie: x".into()),
             user_agent: Some("  ".into()),
+            ..SourceContext::default()
         };
         assert_eq!(
             source.headers(),
@@ -1334,4 +1568,81 @@ mod tests {
         }
         assert!(serde_json::from_str::<HistoryRange>("\"month\"").is_err());
     }
+}
+
+/// The unpacked extension's folder, for the Connection page.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionFolder {
+    pub path: String,
+    pub version: Option<String>,
+    /// The signed Firefox add-on beside the folder, when there is one.
+    pub firefox_path: Option<String>,
+}
+
+/// A site subtitles are searched on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubtitleSource {
+    OpenSubtitles,
+    Subdl,
+}
+
+/// Subtitles picked from a subtitle site for a download.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSubtitle {
+    pub source: SubtitleSource,
+    /// OpenSubtitles' file id, or SubDL's path to the archive.
+    pub id: String,
+    pub language: String,
+    /// The episode to take from an archive that holds a whole season.
+    #[serde(default)]
+    pub episode: Option<u32>,
+}
+
+/// What to search subtitles by.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleQuery {
+    pub query: String,
+    pub year: Option<u32>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    /// ISO 639-1, as `tr` or `en`.
+    pub language: String,
+}
+
+/// One subtitle file a site offers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleHit {
+    pub subtitle: ExternalSubtitle,
+    /// The release it was timed to, which says whether it will line up.
+    pub release: String,
+    pub title: Option<String>,
+    pub year: Option<u32>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub downloads: Option<u64>,
+    /// Uploaded by someone the site vouches for.
+    pub trusted: bool,
+    /// Translated by a machine rather than a person.
+    pub machine: bool,
+    pub hearing_impaired: bool,
+}
+
+/// What every site that was asked found, and what each that failed said.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleSearch {
+    pub hits: Vec<SubtitleHit>,
+    pub failures: Vec<SubtitleFailure>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleFailure {
+    pub source: SubtitleSource,
+    pub message: String,
 }

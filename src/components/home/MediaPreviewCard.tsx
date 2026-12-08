@@ -1,17 +1,26 @@
-import { Eye, Heart, ImageOff, Images, Music, Radio } from 'lucide-react';
+import { Eye, Heart, ImageOff, Images, ListVideo, Music, Radio } from 'lucide-react';
 
 import { InlineNotice } from '@/components/ui/InlineNotice';
 import { PlatformBadge } from '@/components/ui/PlatformBadge';
 import { useThumbnail } from '@/hooks/useThumbnail';
-import { useTranslation } from '@/i18n';
+import { useTranslation, type TranslationKey } from '@/i18n';
 import { cn } from '@/lib/cn';
 import { formatCount, formatDuration, formatUploadDate } from '@/lib/format';
 import type { MediaMetadata } from '@/types';
 
+/** The readers' warnings, as `providers/instagram.rs` and `providers/spotify` name them. */
+const READER_WARNINGS: [string, TranslationKey][] = [
+  ['instagramSignIn', 'preview.warningInstagramSignIn'],
+  ['instagramPartial', 'preview.warningInstagramPartial'],
+  ['instagramPaused', 'preview.warningInstagramPaused'],
+  ['spotifyLimited', 'preview.warningSpotifyLimited'],
+  ['spotifyPartial', 'preview.warningSpotifyPartial'],
+];
+
 /** A fact laid over the thumbnail: the running time, "live", the item count.
  *  Also the running time on a tile of the grid a carousel is picked from. */
 export const CHIP =
-  'absolute flex items-center gap-1 rounded-md bg-black/70 px-1.5 py-0.5 text-[12px] font-medium text-white';
+  'absolute flex items-center gap-1 rounded-[7px] bg-black/60 px-1.5 py-0.5 text-[12px] font-semibold text-white backdrop-blur-md';
 
 export function MediaPreviewCard({ metadata }: { metadata: MediaMetadata }) {
   const { t, language } = useTranslation();
@@ -30,7 +39,7 @@ export function MediaPreviewCard({ metadata }: { metadata: MediaMetadata }) {
   const songs = metadata.tracks.length;
 
   return (
-    <article className="overflow-hidden rounded-[var(--radius-card)] border border-card-edge bg-surface">
+    <article className="overflow-hidden rounded-[var(--radius-card)] surface-card">
       <div className="relative aspect-video w-full overflow-hidden bg-surface-sunken">
         {loading && <div aria-hidden="true" className="skeleton absolute inset-0" />}
 
@@ -66,10 +75,15 @@ export function MediaPreviewCard({ metadata }: { metadata: MediaMetadata }) {
           )
         )}
 
-        {songs > 0 ? (
+        {metadata.listing ? (
+          <span className={cn(CHIP, 'left-2.5 top-2.5')}>
+            <ListVideo size={12} />
+            {t('preview.videos', { n: metadata.entryCount ?? songs })}
+          </span>
+        ) : songs > 0 ? (
           <span className={cn(CHIP, 'left-2.5 top-2.5')}>
             <Music size={12} />
-            {t('preview.songs', { n: songs })}
+            {songs === 1 ? t('preview.song') : t('preview.songs', { n: songs })}
           </span>
         ) : (
           metadata.entryCount != null &&
@@ -83,7 +97,7 @@ export function MediaPreviewCard({ metadata }: { metadata: MediaMetadata }) {
       </div>
 
       <div className="p-4">
-        <h3 className="line-clamp-2 text-[15px] font-semibold leading-snug tracking-[-0.01em] text-fg">
+        <h3 className="line-clamp-2 text-[16px] font-semibold leading-snug tracking-[-0.015em] text-fg">
           {metadata.title}
         </h3>
 
@@ -117,12 +131,18 @@ export function MediaPreviewCard({ metadata }: { metadata: MediaMetadata }) {
           {uploaded && <span>{uploaded}</span>}
         </div>
 
-        {/* Notes the source itself could not tell us -- currently only that no
-            provider recognised the site, so the result is a best-effort read of
-            the page's own tags. */}
+        {/* Notes the source itself could not tell us: that no provider
+            recognised the site, so the result is a best-effort read of the
+            page's own tags, or how far an Instagram account or a playlist
+            was read. */}
         {metadata.warnings.includes('generic') && (
           <InlineNotice className="mt-3">{t('preview.warningGeneric')}</InlineNotice>
         )}
+        {READER_WARNINGS.filter(([code]) => metadata.warnings.includes(code)).map(([code, key]) => (
+          <InlineNotice key={code} className="mt-3">
+            {t(key)}
+          </InlineNotice>
+        ))}
       </div>
     </article>
   );

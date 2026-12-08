@@ -228,6 +228,82 @@ pub async fn open_log_dir() -> AppResult<()> {
     }
 }
 
+/// The unpacked extension's folder, brought up to date before it is shown.
+/// It takes no path either.
+pub async fn open_extension_dir() -> AppResult<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        on_worker(|| {
+            crate::extension_copy::sync()?;
+            let dir = crate::extension_copy::dir()?;
+            #[cfg(windows)]
+            let _com = Com::sta();
+            settle(
+                tauri_plugin_opener::open_path(&dir, None::<&str>),
+                "the extension folder could not be shown",
+            )
+        })
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err(AppError::Other("the extension folder is only shown on the desktop".into()))
+    }
+}
+
+/// The signed Firefox add-on, selected in its folder, ready to be dragged onto
+/// Firefox. It takes no path either.
+pub async fn reveal_firefox_addon() -> AppResult<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        on_worker(|| {
+            crate::extension_copy::sync()?;
+            let file = crate::extension_copy::firefox_on_disk().ok_or_else(|| {
+                AppError::Other("this build carries no signed Firefox add-on".into())
+            })?;
+            settle(
+                tauri_plugin_opener::reveal_item_in_dir(&file),
+                "the Firefox add-on could not be shown",
+            )
+        })
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err(AppError::Other("the Firefox add-on is only offered on the desktop".into()))
+    }
+}
+
+/// The folder downloads are saved to, for the Downloads screen's folder
+/// button. The caller names no path: it is the one in the settings, so this
+/// cannot be pointed anywhere else either. A folder that is not there yet -- a
+/// fresh install before its first download -- is made, as the first download
+/// would make it.
+pub async fn open_download_dir(dir: String) -> AppResult<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        on_worker(move || {
+            let dir = PathBuf::from(dir.trim());
+            if !dir.is_absolute() {
+                return Err(AppError::Other(format!("{} is not a full path", dir.display())));
+            }
+            std::fs::create_dir_all(&dir)?;
+            #[cfg(windows)]
+            let _com = Com::sta();
+            settle(
+                tauri_plugin_opener::open_path(&dir, None::<&str>),
+                "the download folder could not be opened",
+            )
+        })
+        .await
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = dir;
+        Err(AppError::Other("the download folder is only opened on the desktop".into()))
+    }
+}
+
 /// What a launch through the opener came to.
 #[cfg(not(target_os = "android"))]
 fn settle(result: Result<(), tauri_plugin_opener::Error>, doing: &str) -> AppResult<()> {
@@ -351,13 +427,13 @@ mod tests {
             .iter()
             .chain(AUDIO_EXTENSIONS)
             .chain(IMAGE_EXTENSIONS)
-            .chain(crate::export::CONTAINERS.iter())
+            .chain(crate::media::export::CONTAINERS.iter())
             .copied()
             .map(str::to_string)
             .chain(
-                crate::converter::catalogue()
+                crate::media::converter::catalogue()
                     .into_iter()
-                    .map(|format| crate::converter::extension_for(&format.id).to_string()),
+                    .map(|format| crate::media::converter::extension_for(&format.id).to_string()),
             );
         for ext in written {
             assert!(openable(Path::new(&format!("x.{ext}"))).is_ok(), "{ext}");

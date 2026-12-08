@@ -82,7 +82,9 @@ fn build(settings: &Settings) -> AppResult<reqwest::Client> {
         .connect_timeout(Duration::from_secs(settings.network_timeout_sec.min(60)))
         .read_timeout(Duration::from_secs(settings.network_timeout_sec))
         .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(6)
+        // Room for every connection of a split download to be reused for its
+        // next ranged request rather than reopened.
+        .pool_max_idle_per_host(crate::downloader::segmented::MAX_CONNECTIONS as usize)
         .redirect(reqwest::redirect::Policy::limited(10))
         .tcp_keepalive(Duration::from_secs(60));
 
@@ -183,6 +185,25 @@ pub async fn explain_failure(app: &tauri::AppHandle, err: AppError) -> AppError 
             err
         }
     }
+}
+
+/// How long the line gets to answer before it counts as down.
+const LINE_PROBE: Duration = Duration::from_secs(4);
+
+/// Whether the internet can be reached at all, as opposed to one host of it.
+///
+/// A connection opened to GitHub and closed again, with nothing sent: the one
+/// place besides the media's own source that the app already talks to. Behind
+/// a proxy a direct connection says nothing about the line, so there the
+/// answer is always yes and a failure is treated as the host's.
+pub async fn line_is_up(settings: &Settings) -> bool {
+    if settings.proxy_url.is_some() {
+        return true;
+    }
+    matches!(
+        tokio::time::timeout(LINE_PROBE, tokio::net::TcpStream::connect(("github.com", 443))).await,
+        Ok(Ok(_))
+    )
 }
 
 /// On the desktop, a failed lookup is reported as it is.

@@ -15,16 +15,16 @@
 //! a grandchild, costs the progress readout entirely, and is why every run
 //! started here is started as a family that can be killed as one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::downloader::control::TaskControl;
 use crate::downloader::http::ProgressSample;
 use crate::downloader::plan::KeptRange;
+use crate::downloader::speed::SpeedTracker;
 use crate::error::{AppError, AppResult};
 use crate::providers::engine;
 use crate::settings::Settings;
@@ -59,6 +59,9 @@ pub struct EngineDownload<'a> {
     /// wanted: it is a rendition with a picture of its own, the only place the
     /// source keeps its sound. See [`crate::downloader::plan::DownloadPlan::sound_from_muxed`].
     pub sound_from_second: bool,
+    /// The engine reads this description of the stream instead of the link.
+    /// See [`crate::providers::captured`].
+    pub info_file: Option<&'a Path>,
 }
 
 /// Download once with nothing behind it, and -- only for a refusal a linked
@@ -78,7 +81,8 @@ pub async fn run(
     control: Arc<TaskControl>,
     on_progress: &mut (dyn FnMut(ProgressSample) + Send),
 ) -> AppResult<u64> {
-    let other = bridge::other_lease(settings, options.url, options.page_url);
+    let other = bridge::first_lease(settings, options.url, options.page_url);
+    let own_session = other.as_ref().is_some_and(bridge::CookieLease::is_own_site);
     let other_jar = other
         .as_ref()
         .map(|lease| lease.path().to_string_lossy().into_owned());
@@ -92,6 +96,17 @@ pub async fn run(
     drop(other);
     let refusal = match first {
         Ok(size) => return Ok(size),
+        Err(AppError::Canceled) => return Err(AppError::Canceled),
+        // The site's own session was behind this attempt already. The file
+        // may still be one anyone can fetch, so it is tried once without;
+        // what the session run said stands if that fails too.
+        Err(err) if own_session => {
+            return match attempt(&options, settings, &control, on_progress, None).await {
+                Ok(size) => Ok(size),
+                Err(AppError::Canceled) => Err(AppError::Canceled),
+                Err(_) => Err(AppError::after_session(err)),
+            };
+        }
         Err(err) => err,
     };
 
@@ -139,7 +154,10 @@ async fn attempt(
     }
     clear_stale_part(options);
 
-    let args = download_args(options, engine::base_args(settings), cookies);
+    let run = Run::begin();
+    let mut base = engine::base_args(settings);
+    base.extend(transfer_args(settings, options.section.is_some(), run.sharing));
+    let args = download_args(options, base, cookies);
     engine::log_engine_invocation(&args);
 
     let mut tree = process::spawn_tree(
@@ -163,7 +181,7 @@ async fn attempt(
     let stderr_handle = tokio::spawn(async move {
         let mut collected = Diagnostics::default();
         if let Some(stderr) = stderr {
-            let mut lines = BufReader::new(stderr).lines();
+            let mut lines = process::Lines::new(stderr);
             while let Ok(Some(line)) = lines.next_line().await {
                 collected.push(&logging::redact(&line));
             }
@@ -171,9 +189,11 @@ async fn attempt(
         collected.into_text()
     });
 
-    let mut reader = BufReader::new(stdout).lines();
+    let mut reader = process::Lines::new(stdout);
     let mut last_sample: Option<ProgressSample> = None;
     let mut run_progress = RunProgress::default();
+    let mut rate = Rate::new(fragments_on_disk(options.target));
+    let mut finishing = Finishing::default();
     let mut last_emit = Instant::now();
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -183,8 +203,12 @@ async fn attempt(
             line = reader.next_line() => {
                 match line {
                     Ok(Some(line)) => {
-                        if let Some(sample) = parse_progress(&line).or_else(|| already_on_disk(&line)) {
-                            let sample = run_progress.fold(progress_part(&line), sample);
+                        let parsed = parse_progress(&line)
+                            .map(|sample| (sample, true))
+                            .or_else(|| already_on_disk(&line).map(|sample| (sample, false)));
+                        if let Some((sample, moving)) = parsed {
+                            let mut sample = run_progress.fold(progress_part(&line), sample);
+                            rate.read(&mut sample, moving, Instant::now());
                             // Rate-limit the emission, not the parsing: the
                             // engine can print several times a second.
                             if last_emit.elapsed() >= Duration::from_millis(400) {
@@ -194,6 +218,10 @@ async fn attempt(
                             last_sample = Some(sample);
                         } else if !line.trim().is_empty() {
                             log_debug!("engine-dl", "{}", logging::redact(line.trim()));
+                            if finishing.read(&line) {
+                                on_progress(finishing.sample(None));
+                                last_emit = Instant::now();
+                            }
                         }
                     }
                     Ok(None) => break false,
@@ -208,6 +236,19 @@ async fn attempt(
             _ = poll.tick() => {
                 if control.interrupted() {
                     break true;
+                }
+                if last_emit.elapsed() >= Duration::from_millis(400) {
+                    if let Some(percent) = finishing.measure() {
+                        on_progress(finishing.sample(Some(percent)));
+                        last_emit = Instant::now();
+                    } else if let Some(sample) = last_sample.as_mut().filter(|_| !finishing.started) {
+                        // A stalled transfer prints nothing, and its last
+                        // rate would otherwise stay on screen throughout.
+                        if rate.quiet(sample, Instant::now()) {
+                            on_progress(sample.clone());
+                            last_emit = Instant::now();
+                        }
+                    }
                 }
             }
         }
@@ -239,7 +280,9 @@ async fn attempt(
         ));
     }
 
-    if let Some(sample) = last_sample {
+    // Not after a merge: the last transfer figure would put the bar back on
+    // the download it has already moved past.
+    if let Some(sample) = last_sample.filter(|_| !finishing.started) {
         on_progress(sample);
     }
 
@@ -248,6 +291,63 @@ async fn attempt(
     let written = resolve_output(options.target)?;
     let size = std::fs::metadata(&written).map(|m| m.len()).unwrap_or(0);
     Ok(size)
+}
+
+/// Engine runs going at this moment.
+static RUNS: AtomicU32 = AtomicU32::new(0);
+
+/// One engine run, counted for as long as it lasts.
+struct Run {
+    /// How many runs were going when this one began, itself included.
+    sharing: u32,
+}
+
+impl Run {
+    fn begin() -> Self {
+        Self { sharing: RUNS.fetch_add(1, Ordering::AcqRel) + 1 }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        RUNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A fragmented stream (HLS, DASH) over as many connections as a download may
+/// open. A section is fetched by FFmpeg, which takes no such option. `sharing`
+/// is how many engine runs are going, this one included.
+fn transfer_args(settings: &Settings, sectioned: bool, sharing: u32) -> Vec<String> {
+    let mut args = Vec::new();
+    if sectioned {
+        return args;
+    }
+    // The engine is outside the app's shared budget and limits each of its
+    // connections, not the run. So one connection, on this run's share of the
+    // limit among the runs going as it starts: a run on its own has all of it.
+    // The share is fixed for the run, so one that started alone keeps the
+    // whole limit beside a later one until it ends.
+    if settings.speed_limit_kb > 0 {
+        let share = settings.speed_limit_kb / sharing.clamp(1, settings.max_concurrent_downloads.max(1));
+        args.push("--limit-rate".into());
+        args.push(format!("{}K", share.max(1)));
+        return args;
+    }
+    let at_once = fragments_at_once(settings, sectioned);
+    if at_once > 1 {
+        args.push("--concurrent-fragments".into());
+        args.push(at_once.to_string());
+    }
+    args
+}
+
+/// How many pieces of a fragmented stream a run fetches at once, as
+/// `transfer_args` asks for them.
+pub fn fragments_at_once(settings: &Settings, sectioned: bool) -> u32 {
+    if sectioned || settings.speed_limit_kb > 0 || settings.low_resource_mode {
+        return 1;
+    }
+    settings.connections_per_download.max(1)
 }
 
 /// Everything after the shared arguments: what to fetch, how much of it, and
@@ -364,6 +464,10 @@ fn download_args(
         args.push(jar.to_string());
     }
 
+    if let Some(file) = options.info_file {
+        args.push("--load-info-json".into());
+        args.push(file.to_string_lossy().into_owned());
+    }
     args.push(options.url.to_string());
     args
 }
@@ -543,6 +647,8 @@ fn parse_progress(line: &str) -> Option<ProgressSample> {
         // A segmented download resumes by re-running the engine, which picks up
         // its own fragment state.
         resumable: true,
+        segments: Vec::new(),
+        finishing: false,
     })
 }
 
@@ -576,6 +682,8 @@ fn already_on_disk(line: &str) -> Option<ProgressSample> {
         eta_sec: None,
         percent: Some(100.0),
         resumable: true,
+        segments: Vec::new(),
+        finishing: false,
     })
 }
 
@@ -616,6 +724,183 @@ impl RunProgress {
     }
 }
 
+/// The run's speed, worked out from the bytes it reports and averaged as the
+/// native path's is. The engine's own figure is the current request's, begun
+/// again with each chunk and fragment, and swings with them.
+struct Rate {
+    tracker: Option<SpeedTracker>,
+    last: u64,
+    /// Bytes still to be read back from fragments an earlier run left half
+    /// fetched. The engine counts them as it resumes each, in a burst that is
+    /// no part of the speed (measured 2026-11-04: 9 MB in a third of a second,
+    /// on a line that carries 3 MB in a second).
+    owed: u64,
+}
+
+impl Rate {
+    fn new(owed: u64) -> Self {
+        Self { tracker: None, last: 0, owed }
+    }
+
+    /// `moving`: a transfer's reading, rather than a part found finished on
+    /// disk.
+    fn read(&mut self, sample: &mut ProgressSample, moving: bool, now: Instant) {
+        let fresh = sample.received.saturating_sub(self.last);
+        self.last = self.last.max(sample.received);
+        match &mut self.tracker {
+            // What a run starts from was on disk before it began.
+            None => self.tracker = Some(SpeedTracker::new(sample.received)),
+            Some(tracker) => {
+                let owed = fresh.min(self.owed);
+                self.owed -= owed;
+                tracker.record_at(if moving { fresh - owed } else { 0 }, now);
+            }
+        }
+        self.apply(sample);
+    }
+
+    /// Nothing heard for a while: true when that moved the readout.
+    fn quiet(&mut self, sample: &mut ProgressSample, now: Instant) -> bool {
+        let moved = self.tracker.as_mut().is_some_and(|tracker| tracker.record_at(0, now));
+        if moved {
+            self.apply(sample);
+        }
+        moved
+    }
+
+    fn apply(&self, sample: &mut ProgressSample) {
+        let speed = self.tracker.as_ref().map_or(0.0, SpeedTracker::speed_bps);
+        sample.speed_bps = speed;
+        sample.eta_sec = sample
+            .total
+            .filter(|_| speed > 0.0)
+            .map(|total| total.saturating_sub(sample.received) as f64 / speed);
+    }
+}
+
+/// The bytes in the fragments an earlier run of `target` left half fetched:
+/// `<stem>.….part-Frag<n>.part`, beside it.
+fn fragments_on_disk(target: &Path) -> u64 {
+    let (Some(dir), Some(stem)) = (target.parent(), target.file_stem().and_then(|stem| stem.to_str())) else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let prefix = format!("{stem}.");
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix) && name.contains(".part-Frag"))
+        })
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// What the engine does once its transfers are over: merge the formats it
+/// fetched, or fix a file it wrote. Each step rewrites the whole download --
+/// minutes for a film on a hard disk -- with nothing printed until it is done,
+/// so how far it has got is read off the size of the file it is writing.
+#[derive(Default)]
+struct Finishing {
+    started: bool,
+    /// The files the engine wrote, in the order it named them.
+    parts: Vec<PathBuf>,
+    /// The file the current step is writing, and the bytes it reads from.
+    writing: Option<(PathBuf, u64)>,
+    last_percent: Option<f64>,
+}
+
+impl Finishing {
+    /// Take in a line that is not a progress line. True when a step has just
+    /// begun.
+    fn read(&mut self, line: &str) -> bool {
+        if let Some(part) = part_written(line) {
+            self.parts.push(part);
+            return false;
+        }
+        let Some((step, rest)) = post_step(line) else {
+            return false;
+        };
+        self.started = true;
+        self.last_percent = None;
+        self.writing = quoted(rest).map(PathBuf::from).and_then(|file| {
+            // A merge reads every part; a fix reads the file it rewrites.
+            let read: u64 = if step == "Merger" {
+                self.parts.iter().filter_map(|part| std::fs::metadata(part).ok()).map(|meta| meta.len()).sum()
+            } else {
+                std::fs::metadata(&file).ok()?.len()
+            };
+            (read > 0).then(|| (temp_name(&file), read))
+        });
+        true
+    }
+
+    /// How far the current step has got, when that has moved since last asked.
+    fn measure(&mut self) -> Option<f64> {
+        let (file, read) = self.writing.as_ref()?;
+        let written = std::fs::metadata(file).ok()?.len();
+        // Never the whole: the step is not over until the engine says so.
+        let percent = (written as f64 / *read as f64 * 100.0).clamp(0.0, 99.0).floor();
+        if self.last_percent == Some(percent) {
+            return None;
+        }
+        self.last_percent = Some(percent);
+        Some(percent)
+    }
+
+    fn sample(&self, percent: Option<f64>) -> ProgressSample {
+        ProgressSample {
+            percent,
+            finishing: true,
+            ..ProgressSample::default()
+        }
+    }
+}
+
+/// A file the engine has written or found already written:
+/// `[download] Destination: <path>` or `[download] <path> has already been
+/// downloaded`.
+fn part_written(line: &str) -> Option<PathBuf> {
+    let rest = line.strip_prefix("[download] ")?;
+    let path = rest
+        .strip_prefix("Destination: ")
+        .or_else(|| rest.strip_suffix(" has already been downloaded"))?;
+    (!path.trim().is_empty()).then(|| PathBuf::from(path.trim()))
+}
+
+/// The step a post-processing line announces, and what follows its tag:
+/// `[Merger] Merging formats into "<path>"`, `[FixupM3u8] Fixing MPEG-TS in
+/// MP4 container of "<path>"`.
+fn post_step(line: &str) -> Option<(&str, &str)> {
+    let (tag, rest) = line.strip_prefix('[')?.split_once("] ")?;
+    let known = tag == "Merger"
+        || tag.starts_with("Fixup")
+        || matches!(tag, "VideoRemuxer" | "VideoConvertor" | "ExtractAudio");
+    known.then_some((tag, rest))
+}
+
+/// The path a post-processing line names in double quotes.
+fn quoted(text: &str) -> Option<&str> {
+    let start = text.find('"')? + 1;
+    let end = text.rfind('"')?;
+    (end > start).then(|| &text[start..end])
+}
+
+/// Where the engine writes a step's output before it replaces the original:
+/// `job.e.mp4` becomes `job.e.temp.mp4` (its `prepend_extension`).
+fn temp_name(file: &Path) -> PathBuf {
+    let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    match file.extension() {
+        Some(extension) => file.with_file_name(format!("{stem}.temp.{}", extension.to_string_lossy())),
+        None => file.with_file_name(format!("{stem}.temp")),
+    }
+}
+
 fn parse_number(value: &str) -> Option<f64> {
     if value.is_empty() || value == "NA" || value == "None" {
         return None;
@@ -626,6 +911,145 @@ fn parse_number(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn moved(received: u64) -> ProgressSample {
+        ProgressSample { received, total: Some(100_000_000), ..Default::default() }
+    }
+
+    const STEP: Duration = Duration::from_millis(450);
+
+    #[test]
+    fn a_resumed_run_s_speed_leaves_out_the_fragments_it_reads_back() {
+        // As measured: fragments finished by an earlier run, then 8 MB of
+        // half-fetched ones counted within moments, then 3 MB/s.
+        let start = Instant::now();
+        let mut rate = Rate::new(8_000_000);
+        rate.read(&mut moved(2_000_000), true, start);
+        let mut burst = moved(10_000_000);
+        rate.read(&mut burst, true, start + STEP);
+        assert_eq!(burst.speed_bps, 0.0);
+
+        let mut sample = moved(11_350_000);
+        rate.read(&mut sample, true, start + STEP * 2);
+        assert!((sample.speed_bps - 3_000_000.0).abs() < 1.0, "{}", sample.speed_bps);
+        let eta = sample.eta_sec.unwrap();
+        assert!((eta - 88_650_000.0 / 3_000_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_part_found_on_disk_and_a_quiet_engine_read_as_they_are() {
+        let start = Instant::now();
+        let mut rate = Rate::new(0);
+        rate.read(&mut moved(0), true, start);
+        let mut sample = moved(1_350_000);
+        rate.read(&mut sample, true, start + STEP);
+
+        // The other format, finished by an earlier run: no speed in it.
+        let mut found = moved(51_350_000);
+        rate.read(&mut found, false, start + STEP * 2);
+        assert!(found.speed_bps < 3_000_000.0, "{}", found.speed_bps);
+
+        // Then the engine goes quiet, and the readout comes down with it.
+        let before = found.speed_bps;
+        assert!(!rate.quiet(&mut found, start + STEP * 2 + Duration::from_millis(100)));
+        assert!(rate.quiet(&mut found, start + STEP * 3));
+        assert!(found.speed_bps < before && found.speed_bps > 0.0, "{}", found.speed_bps);
+    }
+
+    #[test]
+    fn half_fetched_fragments_are_found_beside_the_target() {
+        let dir = std::env::temp_dir().join(format!("ud-frags-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("task-7.mp4");
+        for (name, size) in [
+            ("task-7.mp4.part-Frag3.part", 1_000),
+            ("task-7.f137.mp4.part-Frag9.part", 500),
+            ("task-7.mp4.part", 9_000),
+            ("task-70.mp4.part-Frag1.part", 7_000),
+        ] {
+            std::fs::write(dir.join(name), vec![0u8; size]).unwrap();
+        }
+        assert_eq!(fragments_on_disk(&target), 1_500);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_engine_s_own_lines_name_its_files_and_steps() {
+        assert_eq!(part_written(r"[download] Destination: C:\t\job.e.fvideo-1080p.mp4"), Some(PathBuf::from(r"C:\t\job.e.fvideo-1080p.mp4")));
+        assert_eq!(part_written(r"[download] C:\t\job.e.faudio.m4a has already been downloaded"), Some(PathBuf::from(r"C:\t\job.e.faudio.m4a")));
+        assert_eq!(part_written("[download] 100% of 1.70GiB in 00:00:04"), None);
+
+        let (step, rest) = post_step(r#"[Merger] Merging formats into "C:\t\job.e.mp4""#).unwrap();
+        assert_eq!((step, quoted(rest)), ("Merger", Some(r"C:\t\job.e.mp4")));
+        let (step, rest) = post_step(r#"[FixupM3u8] Fixing MPEG-TS in MP4 container of "C:\t\job.e.mp4""#).unwrap();
+        assert_eq!((step, quoted(rest)), ("FixupM3u8", Some(r"C:\t\job.e.mp4")));
+        assert!(post_step("[download] Destination: x").is_none());
+        assert!(post_step("[info] Downloading 1 format(s)").is_none());
+
+        assert_eq!(temp_name(Path::new(r"C:\t\job.e.mp4")), PathBuf::from(r"C:\t\job.e.temp.mp4"));
+    }
+
+    #[test]
+    fn a_merge_is_measured_by_what_it_has_written_of_what_it_reads() {
+        let dir = std::env::temp_dir().join(format!("ud-finishing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let video = dir.join("job.e.fvideo.mp4");
+        let audio = dir.join("job.e.faudio.m4a");
+        std::fs::write(&video, vec![0u8; 900]).unwrap();
+        std::fs::write(&audio, vec![0u8; 100]).unwrap();
+
+        let mut finishing = Finishing::default();
+        assert!(!finishing.read(&format!("[download] Destination: {}", video.display())));
+        assert!(!finishing.read(&format!("[download] Destination: {}", audio.display())));
+        assert!(!finishing.started);
+        assert!(finishing.read(&format!(r#"[Merger] Merging formats into "{}""#, dir.join("job.e.mp4").display())));
+        assert!(finishing.started);
+
+        // Nothing written yet is nothing to say.
+        assert_eq!(finishing.measure(), None);
+        std::fs::write(dir.join("job.e.temp.mp4"), vec![0u8; 250]).unwrap();
+        assert_eq!(finishing.measure(), Some(25.0));
+        assert_eq!(finishing.measure(), None, "an unchanged figure is not sent again");
+        std::fs::write(dir.join("job.e.temp.mp4"), vec![0u8; 1200]).unwrap();
+        assert_eq!(finishing.measure(), Some(99.0));
+
+        let sample = finishing.sample(Some(25.0));
+        assert!(sample.finishing);
+        assert_eq!(sample.percent, Some(25.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_step_with_nothing_to_measure_is_still_announced() {
+        let mut finishing = Finishing::default();
+        assert!(finishing.read("[VideoRemuxer] Remuxing video from mp4 to mkv; Destination: x.mkv"));
+        assert_eq!(finishing.measure(), None);
+    }
+
+    #[test]
+    fn a_limit_gives_each_run_one_connection_and_a_share() {
+        let settings = Settings {
+            connections_per_download: 8,
+            max_concurrent_downloads: 3,
+            ..Settings::default()
+        };
+        assert_eq!(transfer_args(&settings, false, 1), ["--concurrent-fragments", "8"]);
+
+        let limited = Settings { speed_limit_kb: 3000, ..settings.clone() };
+        assert_eq!(transfer_args(&limited, false, 1), ["--limit-rate", "3000K"], "alone, the whole limit");
+        assert_eq!(transfer_args(&limited, false, 3), ["--limit-rate", "1000K"]);
+        assert_eq!(transfer_args(&limited, false, 9), ["--limit-rate", "1000K"], "never more runs than may go");
+        assert!(transfer_args(&limited, true, 1).is_empty(), "FFmpeg takes neither option");
+
+        // What the detail window is told is what the engine was asked for.
+        assert_eq!(fragments_at_once(&settings, false), 8);
+        assert_eq!(fragments_at_once(&limited, false), 1);
+        assert_eq!(fragments_at_once(&settings, true), 1);
+        let light = Settings { low_resource_mode: true, ..settings.clone() };
+        assert_eq!(fragments_at_once(&light, false), 1);
+        assert!(transfer_args(&light, false, 1).is_empty());
+    }
 
     fn options(section: Option<KeptRange>, force_keyframes: bool) -> EngineDownload<'static> {
         EngineDownload {
@@ -638,7 +1062,18 @@ mod tests {
             headers: &[],
             page_url: None,
             sound_from_second: false,
+            info_file: None,
         }
+    }
+
+    #[test]
+    fn a_description_of_the_stream_goes_ahead_of_the_link() {
+        let file = Path::new("C:\\cache\\1.info.json");
+        let options = EngineDownload { info_file: Some(file), ..options(None, false) };
+        let args = download_args(&options, Vec::new(), None);
+        let at = args.iter().position(|arg| arg == "--load-info-json").unwrap();
+        assert_eq!(args[at + 1], "C:\\cache\\1.info.json");
+        assert_eq!(args.last().unwrap(), options.url);
     }
 
     fn args_for(section: Option<KeptRange>, force_keyframes: bool) -> Vec<String> {
@@ -1035,5 +1470,32 @@ mod tests {
     fn percent_is_clamped_when_the_total_was_underestimated() {
         let sample = parse_progress("@P 1200 1000 NA 1.0 0").unwrap();
         assert_eq!(sample.percent, Some(100.0));
+    }
+
+    #[test]
+    fn connections_reach_the_engine() {
+        let settings = Settings {
+            connections_per_download: 8,
+            low_resource_mode: false,
+            ..Settings::default()
+        };
+        let args = transfer_args(&settings, false, 1);
+        assert_eq!(value_after(&args, "--concurrent-fragments").as_deref(), Some("8"));
+
+        // A section is FFmpeg's to fetch, and FFmpeg takes no such option.
+        assert!(transfer_args(&settings, true, 1).is_empty());
+
+        // One connection, or low-resource mode, says nothing at all.
+        let single = Settings {
+            connections_per_download: 1,
+            ..Settings::default()
+        };
+        assert!(transfer_args(&single, false, 1).is_empty());
+        let frugal = Settings {
+            connections_per_download: 8,
+            low_resource_mode: true,
+            ..Settings::default()
+        };
+        assert!(transfer_args(&frugal, false, 1).is_empty());
     }
 }

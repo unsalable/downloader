@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{DownloadMode, QualityPreference};
+use crate::downloader::schedule;
 use crate::paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +18,38 @@ pub enum ThemePreference {
     Dark,
     Light,
     System,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiStyle {
+    #[default]
+    Standard,
+    HyperOs,
+    OneUi,
+}
+
+/// Where a song's lyrics go.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LyricsMode {
+    #[default]
+    Off,
+    /// Into the file's own tags.
+    Embed,
+    /// As an `.lrc` file beside it, which players show line by line.
+    File,
+    Both,
+}
+
+impl LyricsMode {
+    pub fn embeds(self) -> bool {
+        matches!(self, Self::Embed | Self::Both)
+    }
+
+    pub fn writes_file(self) -> bool {
+        matches!(self, Self::File | Self::Both)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,6 +93,60 @@ pub struct Settings {
     pub notifications_enabled: bool,
     pub notify_on_complete: bool,
     pub notify_on_error: bool,
+    /// Look for a newer build by itself: the desktop fetches and installs it,
+    /// the phone offers it. Off, nothing happens until the user asks on the
+    /// About page. `serde(default)` for the reason `browser_link_enabled` gives.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// Carry on with the queue when the app opens, rather than bringing it
+    /// back paused. Off unless asked for: the app otherwise uses no network
+    /// at launch that the user did not start.
+    #[serde(default)]
+    pub resume_on_launch: bool,
+    /// A link the browser extension or another app sends goes straight into
+    /// the queue with the default options. Only the interface reads it: that
+    /// is where a link arrives and where Home would otherwise open it.
+    #[serde(default)]
+    pub quick_download: bool,
+    /// Lend a site's session to the first attempt of every download from it,
+    /// YouTube's too. Off, YouTube's waits for a sign-in wall; TikTok's,
+    /// Reddit's and X's are lent first either way (`Site::lent_first`).
+    #[serde(default)]
+    pub session_first: bool,
+    /// Keep a download's cover as a picture beside it, named after it.
+    #[serde(default)]
+    pub save_cover: bool,
+    /// Find a song's lyrics on LRCLIB, and where to put them.
+    #[serde(default)]
+    pub lyrics: LyricsMode,
+    /// Keys for the subtitle sites, each from the user's own account there.
+    /// Empty leaves that site out.
+    #[serde(default)]
+    pub opensubtitles_api_key: String,
+    /// An OpenSubtitles account raises its daily downloads. Empty downloads
+    /// without one.
+    #[serde(default)]
+    pub opensubtitles_username: String,
+    #[serde(default)]
+    pub opensubtitles_password: String,
+    #[serde(default)]
+    pub subdl_api_key: String,
+    /// On a phone, start downloads only on a connection that does not count
+    /// its data. Means nothing on a desktop, which is not asked.
+    #[serde(default)]
+    pub wifi_only: bool,
+    /// Take the parts SponsorBlock marks out of a YouTube download. Off unless
+    /// asked for: it sends the video's id to SponsorBlock.
+    #[serde(default)]
+    pub skip_sponsors: bool,
+    /// How often each followed list is read again, in hours.
+    #[serde(default = "default_subscription_interval")]
+    pub subscription_interval_hours: u32,
+    /// New items of a followed list start by themselves; off, they wait paused.
+    #[serde(default = "default_true")]
+    pub subscription_auto_download: bool,
+    #[serde(default = "default_true")]
+    pub subscription_notify: bool,
 
     // Downloads
     pub download_dir: String,
@@ -69,12 +156,38 @@ pub struct Settings {
     pub max_concurrent_downloads: u32,
     pub auto_retry_count: u32,
     pub filename_template: String,
+    /// Connections one download may open on a host that allows it. See
+    /// `downloader::segmented`. `serde(default)` so a settings file written
+    /// before this existed still loads.
+    #[serde(default = "default_connections")]
+    pub connections_per_download: u32,
+    /// Write tags, a cover and chapters into a finished file.
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
+    /// The most all downloads together may take, in kilobytes a second. Zero
+    /// is no limit.
+    #[serde(default)]
+    pub speed_limit_kb: u32,
+    /// Run the queue only between `schedule_start` and `schedule_end`, both
+    /// `HH:MM` on this computer's clock.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    #[serde(default = "default_schedule_start")]
+    pub schedule_start: String,
+    #[serde(default = "default_schedule_end")]
+    pub schedule_end: String,
 
     // Appearance
     pub theme: ThemePreference,
     pub language: String,
     pub reduce_motion: bool,
     pub show_animated_background: bool,
+    #[serde(default)]
+    pub ui_style: UiStyle,
+    #[serde(default)]
+    pub ui_style_brand_accent: bool,
+    #[serde(default)]
+    pub amoled_dark: bool,
 
     // Performance
     pub low_resource_mode: bool,
@@ -116,14 +229,33 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             start_with_windows: false,
-            minimize_to_tray: true,
-            close_to_tray: false,
+            // Closing keeps the app in the tray, so downloads carry on; a
+            // minimised window stays on the taskbar like any other.
+            minimize_to_tray: false,
+            close_to_tray: true,
             // Android announces every clipboard read with a banner, and its share
             // sheet is the natural way to hand a link over anyway.
             clipboard_monitoring: !cfg!(target_os = "android"),
             notifications_enabled: true,
             notify_on_complete: true,
             notify_on_error: true,
+            auto_update: default_true(),
+            // A new install picks the queue up where it was left. An older one
+            // keeps what it had through `serde(default)`, which reads false.
+            resume_on_launch: true,
+            quick_download: false,
+            session_first: false,
+            save_cover: false,
+            lyrics: LyricsMode::default(),
+            opensubtitles_api_key: String::new(),
+            opensubtitles_username: String::new(),
+            opensubtitles_password: String::new(),
+            subdl_api_key: String::new(),
+            wifi_only: false,
+            skip_sponsors: false,
+            subscription_interval_hours: default_subscription_interval(),
+            subscription_auto_download: true,
+            subscription_notify: true,
 
             download_dir: paths::default_download_dir().to_string_lossy().into_owned(),
             default_mode: DownloadMode::Video,
@@ -132,6 +264,12 @@ impl Default for Settings {
             max_concurrent_downloads: 3,
             auto_retry_count: 2,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_string(),
+            connections_per_download: default_connections(),
+            embed_metadata: default_true(),
+            speed_limit_kb: 0,
+            schedule_enabled: false,
+            schedule_start: default_schedule_start(),
+            schedule_end: default_schedule_end(),
 
             // A phone opens in the phone's own theme, so a light phone's first
             // run is not a dark film. The desktop keeps the dark it has had.
@@ -143,6 +281,9 @@ impl Default for Settings {
             language: "en".to_string(),
             reduce_motion: false,
             show_animated_background: true,
+            ui_style: UiStyle::Standard,
+            ui_style_brand_accent: false,
+            amoled_dark: false,
 
             low_resource_mode: false,
             // The GPU pass is an NVIDIA encoder; a phone would only ever fail it.
@@ -169,13 +310,37 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn speed_limit_bytes(&self) -> u64 {
+        u64::from(self.speed_limit_kb) * 1024
+    }
+
+    /// Whether the schedule lets the queue run at `now`, in minutes past
+    /// midnight.
+    pub fn schedule_open(&self, now: u32) -> bool {
+        match (schedule::minute_of(&self.schedule_start), schedule::minute_of(&self.schedule_end)) {
+            (Some(start), Some(end)) if self.schedule_enabled => schedule::in_window(now, start, end),
+            _ => true,
+        }
+    }
+
     /// Clamp anything that could destabilise the app if a stale or hand-edited
     /// config carried an out-of-range value.
     pub fn sanitize(&mut self) {
         self.max_concurrent_downloads = self.max_concurrent_downloads.clamp(1, 10);
+        self.subscription_interval_hours = self.subscription_interval_hours.clamp(1, 48);
         self.auto_retry_count = self.auto_retry_count.min(10);
         self.network_timeout_sec = self.network_timeout_sec.clamp(5, 600);
         self.cache_limit_mb = self.cache_limit_mb.clamp(32, 8192);
+        self.connections_per_download = self
+            .connections_per_download
+            .clamp(1, crate::downloader::segmented::MAX_CONNECTIONS);
+
+        if schedule::minute_of(&self.schedule_start).is_none() {
+            self.schedule_start = default_schedule_start();
+        }
+        if schedule::minute_of(&self.schedule_end).is_none() {
+            self.schedule_end = default_schedule_end();
+        }
 
         if self.filename_template.trim().is_empty() {
             self.filename_template = DEFAULT_FILENAME_TEMPLATE.to_string();
@@ -208,6 +373,28 @@ fn default_browser_link() -> bool {
     cfg!(windows)
 }
 
+/// Eight is what download managers have long settled on: enough to fill most
+/// lines, few enough that hosts rarely object.
+fn default_connections() -> u32 {
+    8
+}
+
+fn default_subscription_interval() -> u32 {
+    6
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_schedule_start() -> String {
+    "02:00".to_string()
+}
+
+fn default_schedule_end() -> String {
+    "08:00".to_string()
+}
+
 fn normalize_optional(value: &mut Option<String>) {
     if let Some(inner) = value {
         if inner.trim().is_empty() {
@@ -215,5 +402,52 @@ fn normalize_optional(value: &mut Option<String>) {
         } else {
             *inner = inner.trim().to_string();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schedule_that_is_off_or_broken_stops_nothing() {
+        let mut settings = Settings {
+            schedule_start: "02:00".into(),
+            schedule_end: "08:00".into(),
+            ..Settings::default()
+        };
+        assert!(settings.schedule_open(12 * 60), "off");
+
+        settings.schedule_enabled = true;
+        assert!(!settings.schedule_open(12 * 60));
+        assert!(settings.schedule_open(3 * 60));
+
+        settings.schedule_start = "soon".into();
+        assert!(settings.schedule_open(12 * 60), "not to be read, so not to be obeyed");
+        settings.sanitize();
+        assert_eq!(settings.schedule_start, "02:00");
+        assert!(!settings.schedule_open(12 * 60));
+    }
+
+    #[test]
+    fn settings_saved_before_the_schedule_still_load() {
+        let mut written = serde_json::to_value(Settings::default()).unwrap();
+        let object = written.as_object_mut().unwrap();
+        for key in ["scheduleEnabled", "scheduleStart", "scheduleEnd", "speedLimitKb", "embedMetadata", "autoUpdate", "resumeOnLaunch", "quickDownload", "sessionFirst", "saveCover", "wifiOnly", "skipSponsors", "subscriptionIntervalHours", "subscriptionAutoDownload", "subscriptionNotify", "uiStyle", "uiStyleBrandAccent", "amoledDark"] {
+            assert!(object.remove(key).is_some(), "{key}");
+        }
+        let read: Settings = serde_json::from_value(written).unwrap();
+        assert_eq!(read.ui_style, UiStyle::Standard);
+        assert!(!read.ui_style_brand_accent);
+        assert!(!read.amoled_dark);
+        assert!(read.auto_update, "an install from before the switch keeps updating itself");
+        assert!(!read.resume_on_launch);
+        assert!(!read.session_first, "an install from before the switch keeps its sessions back");
+        assert_eq!(read.subscription_interval_hours, 6);
+        assert!(read.subscription_auto_download && read.subscription_notify);
+        assert!(!read.schedule_enabled);
+        assert_eq!(read.schedule_start, "02:00");
+        assert!(read.embed_metadata);
+        assert_eq!(read.speed_limit_kb, 0);
     }
 }

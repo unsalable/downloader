@@ -10,16 +10,18 @@ import {
   TriangleAlert,
   Video,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type Ref } from 'react';
 
+import { SubtitleSearchDialog } from '@/components/home/SubtitleSearchDialog';
 import { useToolInstall } from '@/components/home/useToolInstall';
 import { InstallProgress } from '@/components/settings/ToolCard';
 import { Button } from '@/components/ui/Button';
 import { Dropdown } from '@/components/ui/Dropdown';
 import { InlineNotice } from '@/components/ui/InlineNotice';
 import { Segmented, type SegmentedOption } from '@/components/ui/Segmented';
+import { Toggle } from '@/components/ui/Toggle';
 import { Tooltip } from '@/components/ui/Tooltip';
-import { useTranslation } from '@/i18n';
+import { errorCopy, useTranslation } from '@/i18n';
 import { cn } from '@/lib/cn';
 import { COLLAPSE } from '@/lib/motion';
 import {
@@ -30,6 +32,7 @@ import {
   decodeQuality,
   encodeQuality,
   qualityOptions,
+  subtitleOptions,
   videoStreamOptions,
   watermarkState,
 } from '@/lib/downloadOptions';
@@ -56,9 +59,16 @@ interface DownloadOptionsPanelProps {
   /** Whether to say what the button fetches. Off while picking from a gallery:
    *  the line describes the first item, and the items need not be alike. */
   showPlan?: boolean;
+  /** The Download button, for the shortcut that presses it. */
+  downloadRef?: Ref<HTMLButtonElement>;
+  /** The link in the field is no longer the one these options are for. */
+  stale?: boolean;
 }
 
 const MODE_ICONS = { video: Video, audio: Music, image: ImageIcon } as const;
+
+/** What a file may be split over: automatic, one connection, or a number. */
+const CONNECTION_CHOICES = ['auto', '1', '2', '4', '8', '16'] as const;
 
 export function DownloadOptionsPanel({
   metadata,
@@ -71,6 +81,8 @@ export function DownloadOptionsPanel({
   downloadLabel,
   nothingPicked = false,
   showPlan = true,
+  downloadRef,
+  stale = false,
 }: DownloadOptionsPanelProps) {
   const { t } = useTranslation();
   const [plan, setPlan] = useState<ipc.PlanSummary | null>(null);
@@ -94,7 +106,11 @@ export function DownloadOptionsPanel({
   );
   const watermark = watermarkState(metadata);
   const languages = useMemo(() => audioLanguageOptions(metadata), [metadata]);
+  const subtitles = useMemo(() => subtitleOptions(metadata), [metadata]);
+  const [findingSubtitles, setFindingSubtitles] = useState(false);
 
+  // Only what the plan depends on: every new request sends the whole metadata
+  // across to be planned again, and the folder or subtitles change nothing.
   const request = useMemo<DownloadRequest>(
     () => ({
       url: metadata.canonicalUrl || metadata.url,
@@ -104,13 +120,23 @@ export function DownloadOptionsPanel({
       audioFormatId: options.advanced ? options.audioFormatId : null,
       container: options.container,
       watermark: options.watermark,
-      outputDir: options.outputDir,
+      outputDir: null,
       title: metadata.title,
       thumbnailUrl: metadata.thumbnailUrl,
       platform: metadata.platform,
       audioLanguage: options.audioLanguage,
     }),
-    [metadata, options],
+    [
+      metadata,
+      options.mode,
+      options.quality,
+      options.advanced,
+      options.videoFormatId,
+      options.audioFormatId,
+      options.container,
+      options.watermark,
+      options.audioLanguage,
+    ],
   );
 
   // Ask the backend what this selection resolves to. Re-runs on every change,
@@ -127,7 +153,9 @@ export function DownloadOptionsPanel({
       .catch((error) => {
         if (!active) return;
         setPlan(null);
-        setPlanError(ipc.toAppError(error).message);
+        // In the user's language, as every other failure on Home is said.
+        const { title, message } = errorCopy(ipc.toAppError(error), IS_MOBILE);
+        setPlanError(`${title}. ${message}`);
       });
     return () => {
       active = false;
@@ -158,7 +186,7 @@ export function DownloadOptionsPanel({
   const outputDir = options.outputDir ?? defaultDownloadDir;
 
   return (
-    <section className="rounded-[var(--radius-card)] border border-card-edge bg-surface p-4">
+    <section className="rounded-[var(--radius-card)] surface-card p-4">
       {modeOptions.length > 1 && (
         <Segmented
           value={options.mode}
@@ -196,6 +224,89 @@ export function DownloadOptionsPanel({
             disabled={options.advanced}
           />
         </div>
+      )}
+
+      {subtitles.length > 1 && options.mode === 'video' && (
+        <div className="mt-3 grid gap-3">
+          <Dropdown
+            label={t('options.subtitles')}
+            value={options.subtitleLanguage ?? ''}
+            options={subtitles}
+            onChange={(language) => onChange({ subtitleLanguage: language || null, externalSubtitle: null })}
+          />
+          {options.subtitleLanguage && (
+            <Segmented
+              label={t('options.subtitlePlacement')}
+              value={options.embedSubtitles ? 'embed' : 'file'}
+              options={[
+                { value: 'file', label: t('options.subtitleFile') },
+                { value: 'embed', label: t('options.subtitleEmbed') },
+              ]}
+              onChange={(value) => onChange({ embedSubtitles: value === 'embed' })}
+              size="sm"
+            />
+          )}
+        </div>
+      )}
+
+      {options.mode === 'video' && !metadata.listing && !metadata.song && (
+        <div className="mt-3 grid gap-3">
+          <div className="flex items-center gap-3 rounded-[var(--radius-control)] bg-fill px-3 py-2.5">
+            <span className="min-w-0 flex-1">
+              <span className="block text-[13px] font-medium text-fg">{t('subsearch.row')}</span>
+              <span className="block truncate text-[12px] text-fg-muted">
+                {options.externalSubtitle
+                  ? options.externalSubtitle.release || t('subsearch.unnamed')
+                  : t('subsearch.rowHint')}
+              </span>
+            </span>
+            {options.externalSubtitle && (
+              <Button variant="ghost" size="sm" onClick={() => onChange({ externalSubtitle: null })}>
+                {t('subsearch.remove')}
+              </Button>
+            )}
+            <Button variant="secondary" size="sm" onClick={() => setFindingSubtitles(true)}>
+              {options.externalSubtitle ? t('subsearch.change') : t('subsearch.find')}
+            </Button>
+          </div>
+          {options.externalSubtitle && !options.subtitleLanguage && (
+            <Segmented
+              label={t('options.subtitlePlacement')}
+              value={options.embedSubtitles ? 'embed' : 'file'}
+              options={[
+                { value: 'file', label: t('options.subtitleFile') },
+                { value: 'embed', label: t('options.subtitleEmbed') },
+              ]}
+              onChange={(value) => onChange({ embedSubtitles: value === 'embed' })}
+              size="sm"
+            />
+          )}
+          <SubtitleSearchDialog
+            open={findingSubtitles}
+            onClose={() => setFindingSubtitles(false)}
+            title={metadata.title}
+            onPick={(hit) => {
+              onChange({ externalSubtitle: hit, subtitleLanguage: null });
+              setFindingSubtitles(false);
+            }}
+          />
+        </div>
+      )}
+
+      {(metadata.chapterCount ?? 0) > 1 && options.mode !== 'image' && !metadata.listing && (
+        <label className="mt-3 flex items-center justify-between gap-3 rounded-[var(--radius-control)] bg-fill px-3 py-2.5">
+          <span className="min-w-0">
+            <span className="block text-[13px] font-medium text-fg">{t('options.splitChapters')}</span>
+            <span className="block text-[12px] text-fg-muted">
+              {t('options.splitChaptersHint', { n: metadata.chapterCount ?? 0 })}
+            </span>
+          </span>
+          <Toggle
+            checked={options.splitChapters}
+            onChange={(checked) => onChange({ splitChapters: checked })}
+            label={t('options.splitChapters')}
+          />
+        </label>
       )}
 
       {watermark !== 'hidden' && (
@@ -251,22 +362,25 @@ export function DownloadOptionsPanel({
         </div>
       </div>
 
-      <button
-        type="button"
-        onClick={() => onChange({ advanced: !options.advanced })}
-        aria-expanded={options.advanced}
-        className="pressable -ml-1.5 mt-3 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[12.5px] font-medium text-fg-muted hover:text-fg"
-      >
-        <Sliders size={13} />
-        {options.advanced ? t('options.advancedHide') : t('options.advanced')}
-        <ChevronDown
-          size={13}
-          className={cn(
-            'transition-transform duration-150 ease-out-quint',
-            options.advanced && 'rotate-180',
-          )}
-        />
-      </button>
+      {/* A list has no streams of its own to pick from. */}
+      {!metadata.listing && (
+        <button
+          type="button"
+          onClick={() => onChange({ advanced: !options.advanced })}
+          aria-expanded={options.advanced}
+          className="pressable -ml-1.5 mt-3 flex items-center gap-1.5 rounded-md px-1.5 py-1 text-[12.5px] font-medium text-fg-muted hover:text-fg"
+        >
+          <Sliders size={13} />
+          {options.advanced ? t('options.advancedHide') : t('options.advanced')}
+          <ChevronDown
+            size={13}
+            className={cn(
+              'transition-transform duration-150 ease-out-quint',
+              options.advanced && 'rotate-180',
+            )}
+          />
+        </button>
+      )}
 
       <AnimatePresence initial={false}>
         {options.advanced && (
@@ -306,6 +420,23 @@ export function DownloadOptionsPanel({
                   })
                 }
               />
+              <Dropdown
+                label={t('options.connections')}
+                value={options.connections == null ? 'auto' : String(options.connections)}
+                options={CONNECTION_CHOICES.map((choice) => ({
+                  value: choice,
+                  label:
+                    choice === 'auto'
+                      ? t('options.connectionsAuto')
+                      : choice === '1'
+                        ? t('options.connectionsOff')
+                        : t('options.connectionsCount', { n: Number(choice) }),
+                }))}
+                onChange={(choice) => onChange({ connections: choice === 'auto' ? null : Number(choice) })}
+              />
+              <p className="-mt-1.5 px-0.5 text-[12px] leading-snug text-fg-muted">
+                {t(options.connections == null ? 'options.connectionsAutoHint' : 'options.connectionsFixedHint')}
+              </p>
             </div>
           </motion.div>
         )}
@@ -340,13 +471,18 @@ export function DownloadOptionsPanel({
         </InlineNotice>
       )}
 
+      {stale && (
+        <InlineNotice className="mt-3.5">{t('preview.stale')}</InlineNotice>
+      )}
+
       <Button
+        ref={downloadRef}
         variant="cta"
         size="lg"
         fullWidth
-        icon={<Download size={17} />}
+        icon={<Download size={18} />}
         loading={submitting}
-        disabled={ffmpegBlocked || plan == null || nothingPicked}
+        disabled={ffmpegBlocked || plan == null || nothingPicked || stale}
         onClick={onDownload}
         className="mt-4"
       >

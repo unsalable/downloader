@@ -1,7 +1,19 @@
 import { AnimatePresence, motion } from 'motion/react';
-import { FolderOpen, Pause, Play, RotateCw, Share, X } from 'lucide-react';
-import { memo, useState } from 'react';
+import {
+  Activity,
+  ArrowUpToLine,
+  FolderOpen,
+  ListMusic,
+  Pause,
+  Play,
+  RotateCw,
+  Share,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { memo, useEffect, useState } from 'react';
 
+import { SongPicker } from '@/components/songs/SongPicker';
 import { IconButton } from '@/components/ui/IconButton';
 import { ROW_LINE } from '@/components/ui/ListGroup';
 import { PlatformBadge } from '@/components/ui/PlatformBadge';
@@ -9,14 +21,16 @@ import { Progress } from '@/components/ui/Progress';
 import { SourceLink } from '@/components/ui/SourceLink';
 import { useFileActions } from '@/hooks/useFileActions';
 import { useThumbnail } from '@/hooks/useThumbnail';
-import { errorCopy, useTranslation } from '@/i18n';
+import { errorCopy, errorMessage, useTranslation } from '@/i18n';
 import type { TranslationKey } from '@/i18n';
 import { cn } from '@/lib/cn';
 import { PROBLEM_TEXT } from '@/lib/fileProblem';
 import { clampPercent, formatBytes, formatEta, formatSpeed } from '@/lib/format';
 import { COLLAPSE, LIST_ITEM } from '@/lib/motion';
 import { IS_MOBILE } from '@/lib/platform';
-import type { DownloadStage, DownloadTask } from '@/types';
+import { qualityText } from '@/lib/qualityLabel';
+import * as ipc from '@/services/ipc';
+import type { DownloadStage, DownloadTask, SongCandidate, SongInfo } from '@/types';
 
 interface DownloadCardProps {
   task: DownloadTask;
@@ -25,6 +39,10 @@ interface DownloadCardProps {
   onCancel: (id: string) => void;
   onRetry: (id: string) => void;
   onRemove: (id: string) => void;
+  /** Move a waiting download to the front of the queue. */
+  onNext?: (id: string) => void;
+  /** Open the download's detail window. A row still to finish opens it when pressed. */
+  onDetails?: (id: string) => void;
 }
 
 /** Stages that are simply "downloading"; the bar already says that. */
@@ -34,6 +52,33 @@ const TRANSFER_STAGES: ReadonlySet<DownloadStage> = new Set(['video', 'audio', '
 const ACTION_SIZE = IS_MOBILE ? 'sm' : 'md';
 
 const LINE = cn(ROW_LINE, 'gap-x-3');
+
+/**
+ * What a download says while the line is down: that it is waiting, and how
+ * long until it tries again. The backend sends the moment once, so the
+ * seconds are counted here.
+ */
+function WaitingForNetwork({ until, wifi }: { until: number; wifi: boolean }) {
+  const { t } = useTranslation();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.ceil((until - now) / 1000));
+
+  return (
+    <>
+      <span className="flex min-w-0 items-center gap-1.5 text-warning">
+        <WifiOff size={13} className="shrink-0" />
+        <span className="truncate">
+          {t(wifi ? 'downloads.waitingForWifi' : 'downloads.waitingForNetwork')}
+        </span>
+      </span>
+      {seconds > 0 && <span>{t('downloads.retryIn', { n: seconds })}</span>}
+    </>
+  );
+}
 
 /**
  * One row of the downloads list: thumbnail, title, a single line saying what
@@ -49,6 +94,8 @@ export const DownloadCard = memo(function DownloadCard({
   onCancel,
   onRetry,
   onRemove,
+  onNext,
+  onDetails,
 }: DownloadCardProps) {
   const { t } = useTranslation();
   const { src } = useThumbnail(task.thumbnailUrl);
@@ -59,12 +106,43 @@ export const DownloadCard = memo(function DownloadCard({
   const isActive = status === 'downloading' || status === 'preparing' || status === 'processing';
   const isDone = status === 'completed';
   const isAbandoned = status === 'failed' || status === 'canceled';
+  const waitingUntil = isActive ? (progress.waitingForNetwork ?? null) : null;
   const outputPath = isDone ? task.outputPath : null;
   // A finished row is a button that opens its file, which is a big target to
   // press for nothing when the file has since been moved or deleted. The
   // attempt is what finds that out, so the row says what it found: gone only
   // when the backend said so, and otherwise which press did not work.
   const file = useFileActions(outputPath);
+  // A row still to finish opens its detail window, as a finished one opens
+  // its file.
+  const details = onDetails && !isDone && !isAbandoned ? () => onDetails(task.id) : null;
+
+  // A song from Spotify that came out wrong, or not at all, can have its
+  // recording picked by hand and be downloaded again with it.
+  const pickable = task.platform === 'spotify' && (isDone || status === 'failed');
+  const [picking, setPicking] = useState(false);
+  const [song, setSong] = useState<SongInfo | null>(null);
+  const [songError, setSongError] = useState<string | null>(null);
+  const openPicker = () => {
+    setPicking(true);
+    setSong(null);
+    setSongError(null);
+    ipc
+      .songChoices(task.request.url, task.request.entry ?? null)
+      .then(setSong)
+      .catch((error) => setSongError(errorMessage(ipc.toAppError(error), IS_MOBILE)));
+  };
+  const chooseSong = async (choice: string, candidate: SongCandidate | null) => {
+    await ipc.chooseSong({
+      url: task.request.url,
+      entry: task.request.entry ?? null,
+      choice,
+      candidate,
+      turnedDown: song?.matched?.url ?? null,
+      taskId: task.id,
+    });
+    setPicking(false);
+  };
 
   const copy = task.error ? errorCopy(task.error, IS_MOBILE) : null;
   const errorTitle = copy?.title ?? t('downloads.failed');
@@ -75,8 +153,8 @@ export const DownloadCard = memo(function DownloadCard({
       <div
         className={cn(
           'flex h-11 w-[72px] shrink-0 items-center justify-center overflow-hidden',
-          'rounded-[var(--radius-thumb)] bg-surface-sunken',
-          isAbandoned && 'opacity-60',
+          'rounded-[var(--radius-thumb)] bg-surface-sunken ring-1 ring-inset ring-[var(--border)]',
+          isAbandoned && 'opacity-60 grayscale',
         )}
       >
         {src ? (
@@ -100,22 +178,26 @@ export const DownloadCard = memo(function DownloadCard({
         {isActive && (
           <>
             <Progress
-              value={progress.percent == null ? null : percent}
+              value={progress.percent == null ? (waitingUntil == null ? null : 0) : percent}
               label={task.title}
+              tone={waitingUntil == null ? 'live' : 'muted'}
               className="mt-1.5"
             />
             <span className={cn(LINE, 'mt-1')}>
               {/* Held to a width so the values after it do not shuffle sideways
                   every time a digit is added. */}
               {progress.percent != null && (
-                <span className="min-w-[34px]">{percent.toFixed(0)}%</span>
+                <span className="min-w-[34px]">{Math.floor(percent)}%</span>
               )}
-              {!TRANSFER_STAGES.has(progress.stage) && (
+              {waitingUntil != null && (
+                <WaitingForNetwork until={waitingUntil} wifi={progress.waitingForWifi === true} />
+              )}
+              {waitingUntil == null && !TRANSFER_STAGES.has(progress.stage) && (
                 <span className="min-w-0 max-w-full truncate">
                   {t(`stage.${progress.stage}` as TranslationKey)}
                 </span>
               )}
-              {progress.speedBps > 0 && (
+              {waitingUntil == null && progress.speedBps > 0 && (
                 <>
                   <span className={cn(!IS_MOBILE && 'min-w-[64px]')}>
                     {formatSpeed(progress.speedBps)}
@@ -136,10 +218,15 @@ export const DownloadCard = memo(function DownloadCard({
 
         {status === 'queued' && <span className={cn(LINE, 'mt-0.5')}>{t('downloads.queued')}</span>}
 
+        {/* Held where it stopped: the bar stays, in the quiet fill, so the row
+            does not jump when it is paused and resumed. */}
+        {status === 'paused' && progress.percent != null && (
+          <Progress value={percent} tone="muted" label={task.title} className="mt-1.5" />
+        )}
         {status === 'paused' && (
-          <span className={cn(LINE, 'mt-0.5')}>
+          <span className={cn(LINE, progress.percent != null ? 'mt-1' : 'mt-0.5')}>
             <span>{t('downloads.paused')}</span>
-            {progress.percent != null && <span>{percent.toFixed(0)}%</span>}
+            {progress.percent != null && <span>{Math.floor(percent)}%</span>}
             {progress.receivedBytes > 0 && (
               <span>
                 {formatBytes(progress.receivedBytes)}
@@ -157,7 +244,7 @@ export const DownloadCard = memo(function DownloadCard({
               </span>
             ) : (
               <>
-                <span className="min-w-0 max-w-full truncate">{task.formatLabel}</span>
+                <span className="min-w-0 max-w-full truncate">{qualityText(task.formatLabel)}</span>
                 {progress.totalBytes != null && progress.totalBytes > 0 && (
                   <span>{formatBytes(progress.totalBytes)}</span>
                 )}
@@ -216,7 +303,7 @@ export const DownloadCard = memo(function DownloadCard({
       aria-label={task.title}
       className={cn(
         'group',
-        outputPath &&
+        (outputPath || details) &&
           'transition-colors duration-150 ease-out-quint hover:bg-surface-hover has-[[data-open]:active]:bg-surface-active',
       )}
     >
@@ -228,6 +315,15 @@ export const DownloadCard = memo(function DownloadCard({
               data-open=""
               onClick={file.open}
               aria-label={t('downloads.openFileNamed', { title: task.title })}
+              className="absolute inset-0 cursor-pointer rounded-[12px]"
+            />
+          )}
+          {details && (
+            <button
+              type="button"
+              data-open=""
+              onClick={details}
+              aria-label={t('downloads.detailsOf', { title: task.title })}
               className="absolute inset-0 cursor-pointer rounded-[12px]"
             />
           )}
@@ -247,7 +343,39 @@ export const DownloadCard = memo(function DownloadCard({
               'reveal-on-hover transition-opacity duration-150 ease-out-quint group-focus-within:opacity-100',
           )}
         >
-          {isActive && (
+          {/* A phone opens the window by pressing the row; the icon is for a
+              pointer, which has the room for it. */}
+          {details && !IS_MOBILE && (
+            <IconButton
+              icon={<Activity size={15} />}
+              label={t('downloads.openDetails')}
+              size={ACTION_SIZE}
+              onClick={details}
+            />
+          )}
+          {waitingUntil != null && (
+            <IconButton
+              icon={<RotateCw size={15} />}
+              label={t('downloads.tryNow')}
+              size={ACTION_SIZE}
+              onClick={() => void ipc.retryWaitingDownloads()}
+            />
+          )}
+          {/* A download waiting for a free slot can be sent to the front of
+              the line, so it is the next to start. A pointer's alone: a phone
+              row has room for two buttons beside a title that can be read. */}
+          {status === 'queued' && onNext && !IS_MOBILE && (
+            <IconButton
+              icon={<ArrowUpToLine size={15} />}
+              label={t('downloads.next')}
+              size={ACTION_SIZE}
+              onClick={() => onNext(task.id)}
+            />
+          )}
+          {/* Waiting is not paused: one that is waiting is held with Pause,
+              like one that is running. Resume used to stand on a waiting row,
+              where the queue had nothing to resume and the press did nothing. */}
+          {(isActive || status === 'queued') && (
             <IconButton
               icon={<Pause size={15} />}
               label={t('downloads.pause')}
@@ -255,12 +383,20 @@ export const DownloadCard = memo(function DownloadCard({
               onClick={() => onPause(task.id)}
             />
           )}
-          {(status === 'paused' || status === 'queued') && (
+          {status === 'paused' && (
             <IconButton
               icon={<Play size={15} />}
               label={t('downloads.resume')}
               size={ACTION_SIZE}
               onClick={() => onResume(task.id)}
+            />
+          )}
+          {pickable && (
+            <IconButton
+              icon={<ListMusic size={15} />}
+              label={t('song.pickAction')}
+              size={ACTION_SIZE}
+              onClick={openPicker}
             />
           )}
           {isAbandoned && (
@@ -310,6 +446,17 @@ export const DownloadCard = memo(function DownloadCard({
           )}
         </div>
       </div>
+
+      {pickable && (
+        <SongPicker
+          open={picking}
+          onClose={() => setPicking(false)}
+          song={song}
+          loadError={songError}
+          note={t(isDone ? 'song.pickNoteReplace' : 'song.pickNoteRetry')}
+          onChoose={chooseSong}
+        />
+      )}
 
       <AnimatePresence initial={false}>
         {showError && technical && (

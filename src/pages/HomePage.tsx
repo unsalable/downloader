@@ -1,19 +1,23 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { readText } from '@tauri-apps/plugin-clipboard-manager';
-import { RotateCcw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Bell, CircleCheck, Clock, Link2, ListVideo, RotateCcw, type LucideIcon } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import { AnalyzingCard } from '@/components/home/AnalyzingCard';
+import { BatchLinks } from '@/components/home/BatchLinks';
 import { ClipboardSuggestion } from '@/components/home/ClipboardSuggestion';
 import { DownloadOptionsPanel } from '@/components/home/DownloadOptionsPanel';
 import { ErrorCard } from '@/components/home/ErrorCard';
+import { FollowDialog } from '@/components/home/FollowDialog';
 import { GalleryPicker } from '@/components/home/GalleryPicker';
 import { Hero } from '@/components/home/Hero';
 import { MediaPreviewCard } from '@/components/home/MediaPreviewCard';
 import { PlatformIndicator } from '@/components/home/PlatformIndicator';
+import { SongMatch } from '@/components/home/SongMatch';
 import { TrackList } from '@/components/home/TrackList';
 import { UrlInput, type UrlInputHandle } from '@/components/home/UrlInput';
 import { useToolInstall } from '@/components/home/useToolInstall';
+import { RecentDownloads } from '@/components/history/RecentDownloads';
 import { InstallProgress } from '@/components/settings/ToolCard';
 import { Button } from '@/components/ui/Button';
 import { InlineNotice } from '@/components/ui/InlineNotice';
@@ -26,21 +30,56 @@ import {
   pickedOf,
   pickedPositions,
 } from '@/lib/gallerySelection';
+import { formatDay } from '@/lib/format';
 import { COLLAPSE, FADE, RISE, T, rise } from '@/lib/motion';
 import { IS_MOBILE } from '@/lib/platform';
-import { normalizeUrl } from '@/lib/url';
+import { extractUrls, linkIn, normalizeUrl } from '@/lib/url';
 import type { SettingsSection } from '@/pages/SettingsPage';
 import * as ipc from '@/services/ipc';
 import { useAnalysisStore } from '@/stores/useAnalysisStore';
 import { useToolsStore } from '@/stores/useToolsStore';
-import type { AppErrorInfo, DownloadRequest, Settings } from '@/types';
+import type { AppErrorInfo, DownloadRequest, KnownLink, Settings } from '@/types';
 
 /** The result arrives as one object: the preview and its options together. */
 const READY = rise(10);
 
+/**
+ * Something a shortcut asked of Home from wherever the user was. `id` tells
+ * one request from the next, so the same kind asked twice is done twice.
+ *
+ *   focus    put the caret in the address field
+ *   paste    take the link on the clipboard and analyse it
+ *   primary  Home's next step: Download when a result is ready, Analyze when
+ *            a link is waiting in the field, and the field otherwise
+ */
+export interface HomeRequest {
+  kind: 'focus' | 'paste' | 'primary';
+  id: number;
+}
+
+/**
+ * The last request carried out. Kept outside the screen, which is unmounted
+ * whenever another is open, so coming back to Home does not do again what was
+ * already done before it left.
+ */
+let lastRequest = 0;
+
+/** Every finished download is something Home can open. */
+const anyDownload = () => true;
+
+const openRecent = (path: string) =>
+  ipc.openFile(path).then(
+    () => true,
+    () => null,
+  );
+
 interface HomePageProps {
   settings: Settings;
+  /** The latest request a shortcut made of Home; see `HomeRequest`. */
+  request?: HomeRequest | null;
   onGoToDownloads: () => void;
+  /** The followed lists, after following one. */
+  onOpenSubscriptions: () => void;
   /** Settings, opened at `section` when there is one to point at. */
   onOpenSettings: (section?: SettingsSection) => void;
   inputRef: React.RefObject<UrlInputHandle | null>;
@@ -48,13 +87,16 @@ interface HomePageProps {
 
 export function HomePage({
   settings,
+  request,
   onGoToDownloads,
+  onOpenSubscriptions,
   onOpenSettings,
   inputRef,
 }: HomePageProps) {
-  const { t } = useTranslation();
+  const { t, language } = useTranslation();
 
   const url = useAnalysisStore((state) => state.url);
+  const analyzedUrl = useAnalysisStore((state) => state.analyzedUrl);
   const phase = useAnalysisStore((state) => state.phase);
   const platform = useAnalysisStore((state) => state.platform);
   const metadata = useAnalysisStore((state) => state.metadata);
@@ -68,6 +110,7 @@ export function HomePage({
   const setOptions = useAnalysisStore((state) => state.setOptions);
   const analyze = useAnalysisStore((state) => state.analyze);
   const reset = useAnalysisStore((state) => state.reset);
+  const replaceMetadata = useAnalysisStore((state) => state.replaceMetadata);
 
   const tools = useToolsStore((state) => state.tools);
   const checkingTools = useToolsStore((state) => state.checking);
@@ -75,6 +118,9 @@ export function HomePage({
   const { install: installEngine, error: engineInstallError } = useToolInstall('engine');
 
   const [submitting, setSubmitting] = useState(false);
+  // The list on screen being followed: its dialog is open.
+  const [following, setFollowing] = useState(false);
+  const downloadButtonRef = useRef<HTMLButtonElement | null>(null);
   const [dragging, setDragging] = useState(false);
   // Why the last press of Download did not queue anything.
   const [enqueueError, setEnqueueError] = useState<string | null>(null);
@@ -89,6 +135,40 @@ export function HomePage({
     const listed = metadata?.tracks.length ? metadata.tracks : (metadata?.items ?? []);
     setPicked(new Set(listed.map((entry) => entry.position)));
   }, [metadata]);
+
+  // What the app already has of this. Not a wall: downloading again is a
+  // reasonable thing to want, so it only says so, and leaves a list's copies
+  // unticked rather than out of reach.
+  const [known, setKnown] = useState<KnownLink[]>([]);
+  useEffect(() => {
+    setKnown([]);
+    if (!metadata) return;
+    const urls = metadata.listing
+      ? metadata.tracks.flatMap((track) => track.url ?? [])
+      : [...new Set([metadata.canonicalUrl, metadata.url])];
+    let active = true;
+    ipc
+      .findDownloaded(urls)
+      .then((found) => {
+        if (!active) return;
+        setKnown(found);
+        if (metadata.listing) {
+          const had = new Set(found.map((link) => link.url));
+          setPicked((current) => {
+            const next = new Set(current);
+            for (const track of metadata.tracks) {
+              if (track.url && had.has(track.url)) next.delete(track.position);
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [metadata]);
+  const alreadyHave = metadata?.listing ? undefined : known[0];
   const isGallery = tracks.length === 0 && items.length > 1;
   // What this mode can take from it -- see `pickableItems`.
   const pickable = pickableItems(items, options.mode);
@@ -166,22 +246,57 @@ export function HomePage({
   // A pass that ends with no engine hands the link to the card that offers to
   // install one, rather than holding it for something that is not coming.
   useEffect(() => {
-    if (engineMissing) setHeldTarget(null);
-  }, [engineMissing]);
+    if (engineMissing && heldTarget) startAnalysis(heldTarget);
+  }, [engineMissing, heldTarget, startAnalysis]);
 
   const clearAll = () => reset();
 
+  // Several links pasted or dropped together, waiting to be queued as they
+  // are; see `BatchLinks`.
+  const [batch, setBatch] = useState<string[] | null>(null);
+
+  /** Take what a paste or a drop brought. Says whether there was a link in it. */
+  const take = useCallback(
+    (text: string) => {
+      const links = extractUrls(text);
+      if (links.length > 1) {
+        reset();
+        setBatch(links);
+        return true;
+      }
+      const link = linkIn(text);
+      if (!link) return false;
+      setBatch(null);
+      setUrl(link);
+      startAnalysis(link);
+      return true;
+    },
+    [reset, setUrl, startAnalysis],
+  );
+
+  // A paste into the field itself: one line of several links would arrive
+  // there run together, so that paste is taken here instead.
+  useEffect(() => {
+    const onPaste = (event: ClipboardEvent) => {
+      const text = event.clipboardData?.getData('text/plain') ?? '';
+      if (extractUrls(text).length < 2) return;
+      event.preventDefault();
+      take(text);
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [take]);
+
+  /** Resolves to whether the clipboard held a link to take. */
   const pasteFromClipboard = useCallback(async () => {
     try {
       const text = await readText();
-      const normalized = text ? normalizeUrl(text) : null;
-      if (!normalized) return;
-      setUrl(normalized);
-      startAnalysis(normalized);
+      return text ? take(text) : false;
     } catch {
       // Clipboard can be unavailable; the field is still usable by typing.
+      return false;
     }
-  }, [setUrl, startAnalysis]);
+  }, [take]);
 
   // Drag and drop of a link or a text fragment containing one.
   const dropDepth = useRef(0);
@@ -207,11 +322,7 @@ export function HomePage({
 
       const text =
         event.dataTransfer?.getData('text/uri-list') || event.dataTransfer?.getData('text/plain');
-      const normalized = text ? normalizeUrl(text.split('\n')[0] ?? '') : null;
-      if (!normalized) return;
-
-      setUrl(normalized);
-      startAnalysis(normalized);
+      if (text) take(text);
     };
 
     window.addEventListener('dragenter', onDragEnter);
@@ -224,7 +335,7 @@ export function HomePage({
       window.removeEventListener('dragover', onDragOver);
       window.removeEventListener('drop', onDrop);
     };
-  }, [setUrl, startAnalysis]);
+  }, [take]);
 
   const buildRequest = (): DownloadRequest | null => {
     if (!metadata) return null;
@@ -241,9 +352,14 @@ export function HomePage({
       thumbnailUrl: metadata.thumbnailUrl,
       platform: metadata.platform,
       audioLanguage: options.audioLanguage,
+      subtitleLanguage: options.subtitleLanguage,
+      embedSubtitles: (options.subtitleLanguage != null || options.externalSubtitle != null) && options.embedSubtitles,
+      externalSubtitle: options.mode === 'video' ? (options.externalSubtitle?.subtitle ?? null) : null,
+      splitChapters: (metadata.chapterCount ?? 0) > 1 && options.mode !== 'image' && options.splitChapters,
       // A link from the browser extension is fetched the way its page fetched
       // it, as its analysis was.
       source: handoff?.source ?? null,
+      connections: options.advanced ? options.connections : null,
     };
   };
 
@@ -292,6 +408,45 @@ export function HomePage({
     startAnalysis(clipboardSuggestion);
   };
 
+  // The field was edited after the result came in: the card on screen is
+  // about another link now, and Download would fetch that one. It stays in
+  // view, but nothing is downloaded from it until the new text is analysed.
+  // Both sides normalised: a link handed over by the extension or shared in
+  // from another app is analysed as it came, and only reads the same as the
+  // field once both are put in one form.
+  const stale =
+    phase === 'ready' && url !== analyzedUrl && normalizeUrl(url) !== normalizeUrl(analyzedUrl);
+
+  // A shortcut's request, carried out once Home is on screen (see App).
+  const latest = useRef({ phase, stale, url, startAnalysis, pasteFromClipboard });
+  latest.current = { phase, stale, url, startAnalysis, pasteFromClipboard };
+  useEffect(() => {
+    if (!request || request.id <= lastRequest) return;
+    lastRequest = request.id;
+    const now = latest.current;
+    const focusField = () => inputRef.current?.focus();
+
+    if (request.kind === 'paste') {
+      void now.pasteFromClipboard().then((took) => {
+        if (!took) focusField();
+      });
+      return;
+    }
+    if (request.kind === 'primary') {
+      const button = downloadButtonRef.current;
+      if (now.phase === 'ready' && !now.stale && button && !button.disabled) {
+        button.click();
+        return;
+      }
+      const typed = normalizeUrl(now.url);
+      if (typed && now.phase !== 'analyzing' && (now.phase !== 'ready' || now.stale)) {
+        now.startAnalysis(typed);
+        return;
+      }
+    }
+    focusField();
+  }, [request, inputRef]);
+
   // What the user can do about a failure, beyond trying again. A TikTok post
   // behind a sign-in is answered by the browser's session, and the place that
   // says whether one is lent is Connection -- on the desktop, the only build a
@@ -336,14 +491,17 @@ export function HomePage({
         <Hero />
       </motion.div>
 
-      <div className={cn('shrink-0', isCollapsed && 'pt-6')}>
+      <div data-tour="link" className={cn('shrink-0', isCollapsed && 'pt-6')}>
         <UrlInput
           ref={inputRef}
           value={url}
-          onChange={setUrl}
+          onChange={(value) => {
+            setBatch(null);
+            setUrl(value);
+          }}
           onSubmit={startAnalysis}
           onClear={clearAll}
-          onPaste={pasteFromClipboard}
+          onPaste={() => void pasteFromClipboard()}
           // A held link is already on its way as far as the user is concerned,
           // so the field says so rather than sitting there looking ignored.
           analyzing={phase === 'analyzing' || heldTarget !== null}
@@ -375,7 +533,33 @@ export function HomePage({
         </AnimatePresence>
       </div>
 
-      {IS_MOBILE && phase === 'idle' && engineReady && !url.trim() && (
+      {batch && phase === 'idle' && (
+        <motion.div variants={RISE} initial="initial" animate="animate" className="mt-4">
+          <BatchLinks
+            links={batch}
+            settings={settings}
+            onChange={setBatch}
+            onQueued={() => {
+              setBatch(null);
+              onGoToDownloads();
+            }}
+          />
+        </motion.div>
+      )}
+
+      {/* With nothing in the field, what was downloaded last is the likeliest
+          thing to be wanted next. */}
+      {!IS_MOBILE && !batch && phase === 'idle' && !url.trim() && !engineMissing && (
+        <RecentDownloads
+          accepts={anyDownload}
+          onPress={openRecent}
+          rowLabel="downloads.openFileNamed"
+          shown={3}
+          className="mt-8"
+        />
+      )}
+
+      {IS_MOBILE && !batch && phase === 'idle' && engineReady && !url.trim() && (
         <p className="mt-4 text-center text-[12.5px] leading-relaxed text-fg-faint">
           {t('input.shareHint')}
         </p>
@@ -386,7 +570,7 @@ export function HomePage({
           variants={RISE}
           initial="initial"
           animate="animate"
-          className="mt-4 rounded-[var(--radius-card)] border border-card-edge bg-surface p-4"
+          className="mt-4 rounded-[var(--radius-card)] surface-card p-4"
         >
           <h3 className="text-[14px] font-semibold text-fg">{t('setup.title')}</h3>
           <p className="mt-1.5 text-[13px] leading-relaxed text-fg-muted">
@@ -441,8 +625,92 @@ export function HomePage({
             >
               <MediaPreviewCard metadata={metadata} />
 
+              {metadata.song && (
+                <SongMatch metadata={metadata} song={metadata.song} onChosen={replaceMetadata} />
+              )}
+
+              {metadata.listUrl && !metadata.listing && (
+                <NoteRow
+                  icon={ListVideo}
+                  action={
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        const list = metadata.listUrl!;
+                        setUrl(list);
+                        startAnalysis(list);
+                      }}
+                    >
+                      {t('preview.openList')}
+                    </Button>
+                  }
+                >
+                  {t('preview.inList')}
+                </NoteRow>
+              )}
+
+              {metadata.listing && (
+                <NoteRow
+                  icon={Bell}
+                  action={
+                    <Button variant="secondary" size="sm" icon={<Bell size={14} />} onClick={() => setFollowing(true)}>
+                      {t('follow.button')}
+                    </Button>
+                  }
+                >
+                  {t('follow.note')}
+                </NoteRow>
+              )}
+              {metadata.listing && (
+                <FollowDialog
+                  open={following}
+                  onClose={() => setFollowing(false)}
+                  request={following ? buildRequest() : null}
+                  title={metadata.title}
+                  // What was read of it, which is what following can queue.
+                  count={tracks.length}
+                  onFollowed={() => {
+                    setFollowing(false);
+                    onOpenSubscriptions();
+                  }}
+                />
+              )}
+
               {tracks.length > 0 && (
-                <TrackList tracks={tracks} picked={picked} onChange={setPicked} />
+                <TrackList
+                  tracks={tracks}
+                  picked={picked}
+                  onChange={setPicked}
+                  title={metadata.listing ? t('tracks.videos') : undefined}
+                  totalCount={metadata.listing ? metadata.entryCount : null}
+                  known={known}
+                />
+              )}
+
+              {alreadyHave && (
+                <NoteRow
+                  icon={alreadyHave.queued ? Clock : CircleCheck}
+                  tone={alreadyHave.queued ? 'accent' : 'success'}
+                  action={
+                    alreadyHave.filePath &&
+                    !alreadyHave.queued && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void ipc.revealFile(alreadyHave.filePath!)}
+                      >
+                        {t('downloads.showInFolder')}
+                      </Button>
+                    )
+                  }
+                >
+                  {alreadyHave.queued
+                    ? t('preview.alreadyQueued')
+                    : t('preview.alreadyDownloaded', {
+                        date: formatDay(alreadyHave.downloadedAt ?? 0, language),
+                      })}
+                </NoteRow>
               )}
 
               {/* Closes rather than vanishes when a mode leaves nothing to pick
@@ -466,28 +734,35 @@ export function HomePage({
                 )}
               </AnimatePresence>
 
-              <DownloadOptionsPanel
-                metadata={metadata}
-                options={options}
-                onChange={setOptions}
-                defaultDownloadDir={settings.downloadDir}
-                submitting={submitting}
-                onDownload={() => void startDownload()}
-                downloadError={enqueueError}
-                downloadLabel={
-                  tracks.length > 0
-                    ? t('action.downloadCount', { n: picked.size })
-                    : pickingItems
-                      ? galleryDownloadLabel(pickable, picked)
-                      : undefined
-                }
-                nothingPicked={
-                  tracks.length > 0 ? picked.size === 0 : pickingItems && pickedCount === 0
-                }
-                // The line describes the first item, which says nothing about
-                // a pick from a post whose items need not be alike.
-                showPlan={!pickingItems}
-              />
+              {/* A song with no recording found has nothing to download until
+                  one is picked above. */}
+              {!metadata.song?.notFound && (
+                <DownloadOptionsPanel
+                  metadata={metadata}
+                  options={options}
+                  onChange={setOptions}
+                  defaultDownloadDir={settings.downloadDir}
+                  submitting={submitting}
+                  onDownload={() => void startDownload()}
+                  downloadRef={downloadButtonRef}
+                  stale={stale}
+                  downloadError={enqueueError}
+                  downloadLabel={
+                    tracks.length > 0
+                      ? t('action.downloadCount', { n: picked.size })
+                      : pickingItems
+                        ? galleryDownloadLabel(pickable, picked)
+                        : undefined
+                  }
+                  nothingPicked={
+                    tracks.length > 0 ? picked.size === 0 : pickingItems && pickedCount === 0
+                  }
+                  // The line describes the first item, which says nothing about
+                  // a pick from a post whose items need not be alike, and a list
+                  // has read none of its own.
+                  showPlan={!pickingItems && !metadata.listing}
+                />
+              )}
 
               <button
                 type="button"
@@ -509,19 +784,59 @@ export function HomePage({
             animate={{ opacity: 1 }}
             exit={{ opacity: 0, transition: T.microOut }}
             transition={T.micro}
-            className="fixed inset-0 z-[700] flex items-center justify-center bg-scrim backdrop-blur-sm"
+            className="fixed inset-0 z-[700] flex items-center justify-center bg-scrim p-10 backdrop-blur-sm"
           >
+            {/* A frame round the whole window says the drop lands anywhere. */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-4 rounded-[28px] border-2 border-dashed border-[var(--accent)] opacity-60"
+            />
             <motion.div
               initial={{ scale: 0.94, y: 8 }}
               animate={{ scale: 1, y: 0 }}
               transition={T.spatial}
-              className="rounded-[var(--radius-panel)] border border-card-edge bg-surface px-8 py-6 text-[13.5px] font-medium text-fg shadow-floating"
+              className="surface-card flex flex-col items-center gap-3 rounded-[var(--radius-panel)] px-10 py-7 text-[14px] font-medium text-fg shadow-floating"
             >
+              <span className="brand-fill flex size-12 items-center justify-center rounded-2xl">
+                <Link2 size={22} />
+              </span>
               {t('input.dropHint')}
             </motion.div>
           </motion.div>
         )}
       </AnimatePresence>
+    </div>
+  );
+}
+
+/**
+ * A line about the result rather than part of it -- the list it belongs to,
+ * that it was fetched before -- with what to do about it at its end.
+ */
+function NoteRow({
+  icon: Icon,
+  tone = 'accent',
+  action,
+  children,
+}: {
+  icon: LucideIcon;
+  tone?: 'accent' | 'success';
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="surface-card flex items-center gap-3 rounded-[var(--radius-card)] py-2 pl-2.5 pr-2">
+      <span
+        aria-hidden="true"
+        className={cn(
+          'flex size-8 shrink-0 items-center justify-center rounded-[9px]',
+          tone === 'success' ? 'bg-success-soft text-success' : 'bg-accent-soft text-accent',
+        )}
+      >
+        <Icon size={15} strokeWidth={2.2} />
+      </span>
+      <span className="min-w-0 flex-1 text-[13px] leading-snug text-fg-muted">{children}</span>
+      {action}
     </div>
   );
 }

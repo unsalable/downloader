@@ -9,25 +9,22 @@ pub mod android;
 pub mod bridge;
 pub mod cache;
 pub mod commands;
-pub mod converter;
 pub mod db;
 pub mod downloader;
-pub mod editor_media;
 pub mod error;
-pub mod export;
-pub mod ffmpeg;
+pub mod extension_copy;
 pub mod filename;
 pub mod files;
 pub mod logging;
+pub mod media;
 pub mod model;
 pub mod net;
 pub mod notify;
 pub mod paths;
 pub mod process;
 pub mod providers;
-pub mod queue;
-pub mod range;
 pub mod settings;
+pub mod subscriptions;
 pub mod tools;
 #[cfg(desktop)]
 pub mod tray;
@@ -41,12 +38,12 @@ use tauri::{Emitter, Manager};
 use tauri::{Listener, WindowEvent};
 
 use commands::AppState;
-use converter::ConvertManager;
 use db::Database;
-use editor_media::TimelineManager;
-use export::ExportManager;
-use queue::QueueManager;
-use range::RangeFetchManager;
+use downloader::queue::{self, QueueManager};
+use media::converter::ConvertManager;
+use media::editor_media::TimelineManager;
+use media::export::ExportManager;
+use media::range::RangeFetchManager;
 
 /// Temp files older than a day are leftovers from a crash, not resumable state.
 const TEMP_SWEEP_AGE_SECS: u64 = 60 * 60 * 24;
@@ -76,7 +73,9 @@ pub fn run() {
 
     #[cfg(target_os = "android")]
     {
-        builder = builder.plugin(android::plugin());
+        builder = builder
+            .plugin(android::plugin())
+            .plugin(tauri_plugin_barcode_scanner::init());
     }
 
     let builder = builder
@@ -96,6 +95,7 @@ pub fn run() {
             let database = Arc::new(Database::open(&paths::database_path()?)?);
             let loaded = database.load_settings().unwrap_or_default();
             logging::set_debug_enabled(loaded.debug_logging);
+            downloader::throttle::shared().set(loaded.speed_limit_bytes());
             log_info!("app", "starting version {}", app.package_info().version);
 
             let settings = Arc::new(Mutex::new(loaded.clone()));
@@ -109,6 +109,32 @@ pub fn run() {
             // ask for again would burn a CPU at sign-in.
             let converter = ConvertManager::new(handle.clone(), Arc::clone(&settings));
             converter.spawn_scheduler();
+
+            // Followed lists are read while the app is open or in the tray,
+            // starting with whatever came due while it was closed.
+            let following = subscriptions::Subscriptions::new(
+                handle.clone(),
+                Arc::clone(&database),
+                Arc::clone(&settings),
+                Arc::clone(&queue),
+            );
+            following.spawn();
+
+            // The unpacked extension in the data folder is brought up to this
+            // version, so a browser that loaded it from there is updated with
+            // the app.
+            #[cfg(not(target_os = "android"))]
+            tauri::async_runtime::spawn_blocking(|| match extension_copy::sync() {
+                Ok(synced) if synced.written + synced.removed > 0 => log_info!(
+                    "extension",
+                    "folder updated: {} written, {} removed",
+                    synced.written,
+                    synced.removed
+                ),
+                Ok(_) => {}
+                Err(err) => log_warn!("extension", "folder not updated: {err}"),
+            });
+            app.manage(following);
 
             // An export is one file at a time, started from a screen the user
             // is looking at, so there is nothing to schedule and nothing to
@@ -184,10 +210,24 @@ pub fn run() {
             // Whatever the browser sessions toggle says: the host also carries
             // the videos the extension sends to download, and the toggle only
             // decides whether it may store cookies.
-            #[cfg(windows)]
-            if let Err(err) = bridge::register() {
-                log_warn!("app", "browser link unavailable: {err}");
-            }
+            //
+            // Off the main thread with the other housekeeping that nothing at
+            // start waits for, so the window is not held up by it.
+            let cache_limit_mb = loaded.cache_limit_mb;
+            tauri::async_runtime::spawn_blocking(move || {
+                #[cfg(windows)]
+                if let Err(err) = bridge::register() {
+                    log_warn!("app", "browser link unavailable: {err}");
+                }
+                cache::enforce_limit(cache_limit_mb);
+                // The installer that produced this build has done its job.
+                // Until the update happened it was kept, so that a restart in
+                // between did not mean downloading it again.
+                #[cfg(windows)]
+                if let Ok(dir) = paths::updates_dir() {
+                    updater::sweep_applied(&dir);
+                }
+            });
             // A lease that outlived its engine process is never resumable
             // state, unlike a partial download, so it goes unconditionally.
             bridge::sweep_leases();
@@ -196,15 +236,6 @@ pub fn run() {
                 Ok(count) if count > 0 => log_info!("app", "swept {count} stale temp files"),
                 Err(err) => log_warn!("app", "temp sweep failed: {err}"),
                 _ => {}
-            }
-            cache::enforce_limit(loaded.cache_limit_mb);
-
-            // The installer that produced this build has done its job. Until
-            // the update happened it was kept, so that a restart in between
-            // did not mean downloading it again.
-            #[cfg(windows)]
-            if let Ok(dir) = paths::updates_dir() {
-                updater::sweep_applied(&dir);
             }
 
             // Launched by the autostart entry: stay in the tray rather than
@@ -236,7 +267,12 @@ pub fn run() {
             commands::bridge_status,
             commands::bridge_repair,
             commands::bridge_disconnect,
+            commands::bridge_forget_session,
             commands::bridge_diagnostics,
+            commands::phone_transfer_start,
+            commands::phone_transfer_cancel,
+            commands::phone_transfer_status,
+            commands::phone_transfer_receive,
             commands::take_handoffs,
             commands::get_tools,
             commands::refresh_tools,
@@ -244,16 +280,26 @@ pub fn run() {
             commands::check_tool_update,
             commands::detect_platform,
             commands::analyze_url,
+            commands::song_choices,
+            commands::choose_song,
+            commands::search_subtitles,
             commands::get_thumbnail,
             commands::summarize_plan,
             commands::list_downloads,
+            commands::find_downloaded,
             commands::enqueue_download,
             commands::enqueue_gallery,
             commands::pause_download,
+            commands::retry_waiting_downloads,
             commands::resume_download,
             commands::cancel_download,
             commands::retry_download,
             commands::remove_download,
+            commands::host_limit_count,
+            commands::forget_host_limits,
+            commands::queue_outlook,
+            commands::run_outside_schedule,
+            commands::set_after_queue,
             commands::pause_all_downloads,
             commands::resume_all_downloads,
             commands::clear_finished_downloads,
@@ -281,6 +327,12 @@ pub fn run() {
             commands::remove_conversion,
             commands::clear_finished_conversions,
             commands::list_history,
+            commands::history_platforms,
+            subscriptions::list_subscriptions,
+            subscriptions::add_subscription,
+            subscriptions::update_subscription,
+            subscriptions::remove_subscription,
+            subscriptions::check_subscriptions,
             commands::count_history,
             commands::delete_history_entry,
             commands::clear_history,
@@ -290,6 +342,10 @@ pub fn run() {
             commands::reveal_file,
             commands::share_file,
             commands::open_log_dir,
+            commands::extension_folder,
+            commands::open_extension_dir,
+            commands::reveal_firefox_addon,
+            commands::open_download_dir,
             commands::cache_stats,
             commands::clear_cache,
             commands::get_diagnostics,
@@ -301,7 +357,12 @@ pub fn run() {
             commands::platform_open_app_settings,
             commands::platform_pick_media_files,
             commands::platform_set_system_bars,
+            commands::platform_device_ui_hint,
+            commands::platform_haptic,
             commands::platform_take_shared_text,
+            commands::platform_package_status,
+            commands::platform_open_package,
+            commands::platform_uninstall_package,
             commands::platform_set_portrait_lock,
             commands::check_app_update,
             commands::get_build_commit,
@@ -326,11 +387,7 @@ fn handle_window_event(window: &tauri::Window, event: &WindowEvent) {
                 api.prevent_close();
                 let _ = window.hide();
             } else if let Some(state) = window.app_handle().try_state::<AppState>() {
-                state.queue.shutdown();
-                state.converter.shutdown();
-                state.exporter.shutdown();
-                state.timeline.shutdown();
-                state.fetcher.shutdown();
+                state.shutdown_all();
             }
         }
         WindowEvent::Resized(_) => {

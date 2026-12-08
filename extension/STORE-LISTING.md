@@ -2,15 +2,15 @@
 
 Everything the dashboard asks for. Paste each block into the field it names.
 
-**Package:** `extension-upload.zip`, from `node scripts/pack-extension.mjs`. That is the **store
-build** (see `extension/edition.js`): it lists nothing on YouTube or Spotify, has no session
+**Package:** `extension-upload.zip`, from `node scripts/extension/pack.mjs`. That is the **store
+build** (see `extension/src/edition.js`): it lists nothing on YouTube or Spotify, has no session
 switches, carries none of their code and does not ask for `cookies` or `alarms`. The script also
 strips the development `key` from the manifest, as Google's guidance says, and leaves out
 `key.pem`, `sessions.js`, the icon generator, the notes and any test file. Bump `version` in
-`extension/manifest.json` before every upload; Chrome refuses a package whose version has not
+`extension/src/manifest.json` before every upload; Chrome refuses a package whose version has not
 increased. This one is **1.0.8**.
 
-**Images:** `store-assets/`, from `node scripts/build-store-assets.mjs` (rerun it whenever the
+**Images:** `extension/store-assets/`, from `node scripts/extension/store-assets.mjs` (rerun it whenever the
 popup or the mark changes). They are photographs of the store build's real popup, rendered with
 its own HTML, CSS and JavaScript — not mock-ups — so they show no session switch.
 
@@ -26,7 +26,7 @@ session for members-only videos, and its screenshots showed a "YouTube session" 
 counts a repeat refusal against the developer account, so the store build changes all of that
 rather than appealing:
 
-- **No YouTube, no Spotify.** `UNLISTED_SITES` in `extension/media.js` holds their hosts in the
+- **No YouTube, no Spotify.** `UNLISTED_SITES` in `extension/src/media.js` holds their hosts in the
   store build: no watch page, short link, track or embedded player of theirs is listed, and the
   popup says the site is not available. (The app finds Spotify songs on YouTube, so Spotify is
   YouTube by another road.) Outside that one list, neither name appears anywhere in the package,
@@ -43,7 +43,7 @@ rather than appealing:
   Firefox.
 - **New permissions: none; dropped: two.** Chrome updates it without switching it off.
 
-`scripts/extension/edition.test.mjs` holds all of this: it fails if the store copy names YouTube
+`extension/tests/edition.test.mjs` holds all of this: it fails if the store copy names YouTube
 or Spotify outside the list, carries a fence, `sessions.js` or a `chrome.cookies` call, or if its
 service worker does anything but list, describe and hand over.
 
@@ -58,21 +58,21 @@ one here.
 **Item name**
 
 ```
-Universal Downloader Connector
+Universal Media Downloader+ Connector
 ```
 
 **Summary** (132 characters at most)
 
 ```
-Sends the videos playing in your browser to the Universal Downloader app on this computer, one button per video.
+Sends the videos playing in your browser to the Universal Media Downloader+ app on this computer, one button per video.
 ```
 
 **Description**
 
 ```
-Universal Downloader Connector is the browser half of Universal Downloader, a free desktop application for downloading media.
+Universal Media Downloader+ Connector is the browser half of Universal Media Downloader+, a free desktop application for downloading media.
 
-Play a video on a site and click the extension's icon. The popup lists what the page is playing — streams, video files, audio — each with a Get button. Press it and Universal Downloader comes to the front with the video open, so you can pick the quality before it downloads. The extension never downloads anything itself.
+Play a video on a site and click the extension's icon. The popup lists what the page is playing — streams, video files, audio — each with a Get button. Press it and Universal Media Downloader+ comes to the front with the video open, so you can pick the quality before it downloads. The extension never downloads anything itself.
 
 On sites the app knows, the popup offers the page itself, so the app gets the right title and every quality.
 
@@ -81,23 +81,23 @@ Use it only for videos you own or have permission to download.
 WHAT IT DOES NOT DO
 
 - It has no server, no analytics and no account. Nothing it sees goes to the developer or to any third party.
-- Nothing leaves your computer. The only recipient is the Universal Downloader application, which you installed. It says what each video would download as before you press anything, and downloads one only when you choose to in the app.
+- Nothing leaves your computer. The only recipient is the Universal Media Downloader+ application, which you installed. It says what each video would download as before you press anything, and downloads one only when you choose to in the app.
 - It reads no cookies and no passwords.
 - It does not get around DRM. Protected videos are marked "Protected" and have no button.
 
 HOW IT WORKS
 
-1. Install Universal Downloader on your computer and open it once.
+1. Install Universal Media Downloader+ on your computer and open it once.
 2. Add this extension. A page opens explaining the rest.
 3. Play a video, click the toolbar icon, press Get.
 
-Universal Downloader is open source: https://github.com/unsalable/downloader
+Universal Media Downloader+ is open source: https://github.com/zearkreast/downloader-plus
 ```
 
 **Category:** Tools · **Language:** English
 
-**Images:** `store-assets/en/1-videos.png`, `2-sites.png`, `3-privacy.png` (1280×800),
-small promo tile `store-assets/en/promo-tile-440x280.png` (440×280).
+**Images:** `extension/store-assets/en/1-videos.png`, `2-sites.png`, `3-privacy.png` (1280×800),
+small promo tile `extension/store-assets/en/promo-tile-440x280.png` (440×280).
 
 ---
 
@@ -108,21 +108,21 @@ Mağaza girişi bölümünden dil seçiciyle Türkçe'yi ekleyip bunları doldur
 **Öğe adı**
 
 ```
-Universal Downloader Connector
+Universal Media Downloader+ Connector
 ```
 
 **Özet** (en çok 132 karakter)
 
 ```
-Tarayıcınızda oynayan videoları, her biri için tek düğmeyle bu bilgisayardaki Universal Downloader uygulamasına gönderir.
+Tarayıcınızda oynayan videoları, her biri için tek düğmeyle bu bilgisayardaki Universal Media Downloader+ uygulamasına gönderir.
 ```
 
 **Açıklama**
 
 ```
-Universal Downloader Connector, ücretsiz bir masaüstü indirme uygulaması olan Universal Downloader'ın tarayıcı tarafıdır.
+Universal Media Downloader+ Connector, ücretsiz bir masaüstü indirme uygulaması olan Universal Media Downloader+'nın tarayıcı tarafıdır.
 
-Bir sitede bir video oynatın ve eklentinin simgesine tıklayın. Açılır pencere, sayfanın oynattıklarını — akışları, video dosyalarını, sesleri — her birinin yanında bir İndir düğmesiyle listeler. Bastığınızda Universal Downloader video açık olarak öne gelir; indirmeden önce kaliteyi seçersiniz. Eklentinin kendisi hiçbir şey indirmez.
+Bir sitede bir video oynatın ve eklentinin simgesine tıklayın. Açılır pencere, sayfanın oynattıklarını — akışları, video dosyalarını, sesleri — her birinin yanında bir İndir düğmesiyle listeler. Bastığınızda Universal Media Downloader+ video açık olarak öne gelir; indirmeden önce kaliteyi seçersiniz. Eklentinin kendisi hiçbir şey indirmez.
 
 Uygulamanın tanıdığı sitelerde açılır pencere sayfanın kendisini sunar; böylece uygulama doğru başlığı ve her kaliteyi alır.
 
@@ -131,23 +131,23 @@ Yalnızca size ait olan ya da indirme izniniz olan videolar için kullanın.
 YAPMADIKLARI
 
 - Sunucusu, analitiği ve hesabı yoktur. Gördüğü hiçbir şey geliştiriciye veya üçüncü bir tarafa gitmez.
-- Hiçbir şey bilgisayarınızdan çıkmaz. Tek alıcı, sizin kurduğunuz Universal Downloader uygulamasıdır. Uygulama her videonun nasıl ineceğini siz bir şeye basmadan söyler, ama yalnızca siz uygulamada indirmeyi seçtiğinizde indirir.
+- Hiçbir şey bilgisayarınızdan çıkmaz. Tek alıcı, sizin kurduğunuz Universal Media Downloader+ uygulamasıdır. Uygulama her videonun nasıl ineceğini siz bir şeye basmadan söyler, ama yalnızca siz uygulamada indirmeyi seçtiğinizde indirir.
 - Çerez ya da parola okumaz.
 - DRM'yi aşmaz. Korumalı videolar "Korumalı" olarak işaretlenir ve düğmeleri olmaz.
 
 NASIL ÇALIŞIR
 
-1. Universal Downloader'ı bilgisayarınıza kurun ve bir kez açın.
+1. Universal Media Downloader+'yı bilgisayarınıza kurun ve bir kez açın.
 2. Bu eklentiyi ekleyin. Gerisini anlatan bir sayfa kendiliğinden açılır.
 3. Bir video oynatın, araç çubuğundaki simgeye tıklayın, İndir'e basın.
 
-Universal Downloader açık kaynaktır: https://github.com/unsalable/downloader
+Universal Media Downloader+ açık kaynaktır: https://github.com/zearkreast/downloader-plus
 ```
 
 **Kategori:** Tools · **Dil:** Türkçe
 
-**Görseller:** `store-assets/tr/1-videos.png`, `2-sites.png`, `3-privacy.png` (1280×800),
-küçük tanıtım karosu `store-assets/tr/promo-tile-440x280.png` (440×280).
+**Görseller:** `extension/store-assets/tr/1-videos.png`, `2-sites.png`, `3-privacy.png` (1280×800),
+küçük tanıtım karosu `extension/store-assets/tr/promo-tile-440x280.png` (440×280).
 
 ---
 
@@ -161,13 +161,13 @@ iki izni artık istemiyor.
 **Tek amaç**
 
 ```
-Kullanıcının tarayıcısında oynayan videoları, aynı bilgisayardaki ve kullanıcının kendisinin kurduğu Universal Downloader masaüstü uygulamasına göndermek; uygulama videoyu açar ve kullanıcı kaliteyi seçip indirmeyi orada seçer. Eklentinin kendisi hiçbir şey indirmez.
+Kullanıcının tarayıcısında oynayan videoları, aynı bilgisayardaki ve kullanıcının kendisinin kurduğu Universal Media Downloader+ masaüstü uygulamasına göndermek; uygulama videoyu açar ve kullanıcı kaliteyi seçip indirmeyi orada seçer. Eklentinin kendisi hiçbir şey indirmez.
 ```
 
 **İzin: webRequest**
 
 ```
-Bir sekmenin hangi videoları ve sesleri oynattığını görmek için. Eklenti, sekmelerin medya, XHR ve fetch yanıtlarının başlıklarına bakar (adres, içerik türü, boyut) ve video ya da ses taşıyanları — HLS ve DASH akışlarını, video ve ses dosyalarını — o sekmenin listesine ekler. İstekleri engellemez, değiştirmez veya yönlendirmez; yalnızca yanıt başlıklarını okur. Liste tarayıcının oturum deposunda tutulur, sekme başka bir sayfaya geçince veya kapanınca silinir ve aynı bilgisayardaki Universal Downloader uygulamasından başka hiçbir yere gönderilmez: açılır pencere açıkken, her birinin nasıl ineceğini söylemesi için listelenen ilk birkaç öğe; kullanıcı İndir'e bastığında da o öğe.
+Bir sekmenin hangi videoları ve sesleri oynattığını görmek için. Eklenti, sekmelerin medya, XHR ve fetch yanıtlarının başlıklarına bakar (adres, içerik türü, boyut) ve video ya da ses taşıyanları — HLS ve DASH akışlarını, video ve ses dosyalarını — o sekmenin listesine ekler. İstekleri engellemez, değiştirmez veya yönlendirmez; yalnızca yanıt başlıklarını okur. Liste tarayıcının oturum deposunda tutulur, sekme başka bir sayfaya geçince veya kapanınca silinir ve aynı bilgisayardaki Universal Media Downloader+ uygulamasından başka hiçbir yere gönderilmez: açılır pencere açıkken, her birinin nasıl ineceğini söylemesi için listelenen ilk birkaç öğe; kullanıcı İndir'e bastığında da o öğe.
 ```
 
 **İzin: scripting**
@@ -185,7 +185,7 @@ Videolar, sitenin kullandığı her türlü sunucudan gelir (CDN'ler, oynatıcı
 **İzin: nativeMessaging**
 
 ```
-Bu eklentinin iletişim kurduğu tek kanaldır. Açılır pencerede listelenen ilk birkaç videonun adresini (uygulama her birinin hangi kalitede, hangi biçimde ve yaklaşık ne boyutta ineceğini söylesin diye) ve kullanıcının İndir'e bastığı videonun adresini, Universal Downloader masaüstü uygulamasının kurduğu com.universaldownloader.bridge adlı yerel mesajlaşma sunucusuna Chrome'un stdio kanalı üzerinden gönderir. O sunucuyu Chrome'un kendisi başlatır ve yalnızca bu eklentinin kimliği için başlatır. Hiçbir ağ portu dinlenmez; eklentinin bir sunucusu yoktur.
+Bu eklentinin iletişim kurduğu tek kanaldır. Açılır pencerede listelenen ilk birkaç videonun adresini (uygulama her birinin hangi kalitede, hangi biçimde ve yaklaşık ne boyutta ineceğini söylesin diye) ve kullanıcının İndir'e bastığı videonun adresini, Universal Media Downloader+ masaüstü uygulamasının kurduğu com.universaldownloader.bridge adlı yerel mesajlaşma sunucusuna Chrome'un stdio kanalı üzerinden gönderir. O sunucuyu Chrome'un kendisi başlatır ve yalnızca bu eklentinin kimliği için başlatır. Hiçbir ağ portu dinlenmez; eklentinin bir sunucusu yoktur.
 ```
 
 **İzin: storage**
@@ -230,7 +230,7 @@ Sekmelerin oynattığı medyanın adresleri, eklentinin kendi açılır penceres
 **Gizlilik politikası URL'si**
 
 ```
-https://github.com/unsalable/downloader/blob/main/extension/PRIVACY-CHROME.md
+https://github.com/zearkreast/downloader-plus/blob/main/extension/PRIVACY-CHROME.md
 ```
 
 `extension/PRIVACY-CHROME.md` yalnızca mağaza sürümünü anlatır (oturum yok, çerez yok), iki dili
@@ -248,7 +248,7 @@ parola alanları boş kalır: hiçbir hesap gerekmez.
 ```
 No account or sign-in is needed to test this extension.
 
-1. Install Universal Downloader, the free, open-source Windows application this extension works with: https://github.com/unsalable/downloader/releases/tag/latest (UniversalDownloader_x64-setup.exe). Open the app once; it registers com.universaldownloader.bridge, the native messaging host the extension talks to.
+1. Install Universal Media Downloader+, the free, open-source Windows application this extension works with: https://github.com/zearkreast/downloader-plus/releases/latest (UMD-Plus_x64-setup.exe). Open the app once; it registers com.universaldownloader.bridge, the native messaging host the extension talks to.
 2. Open a page that plays a video, for example https://hls-js.netlify.app/demo/, and let it play.
 3. Click the extension's toolbar icon. The popup lists the video with the quality, format and size the app would download. Press Get: the app comes to the front with the video open, and nothing is downloaded until the user chooses to download it there.
 
@@ -276,7 +276,7 @@ durdurur.
 
 ## 5. addons.mozilla.org
 
-**Package:** `extension-firefox.zip`, from `node scripts/pack-extension.mjs --firefox`: the
+**Package:** `extension-firefox.zip`, from `node scripts/extension/pack.mjs --firefox`: the
 **full build**, with YouTube and the three session switches, in the same version as Chrome's;
 only the manifest is changed for Firefox (see `extension/README.md`).
 
@@ -295,16 +295,16 @@ Zaten ödediğiniz, üyelere özel YouTube videoları için YouTube'dayken gör�
 
 **Data collection.** The Firefox manifest declares `data_collection_permissions: { required:
 ["none"] }`: nothing the extension handles leaves the computer or reaches the developer. The
-cookies the session switches read go to the Universal Downloader application on the same computer
+cookies the session switches read go to the Universal Media Downloader+ application on the same computer
 over native messaging. If a reviewer counts that as collecting authentication information all the
 same, the category that fits is `authenticationInfo`, as optional rather than required, since
 nothing is read until the user turns a switch on. The declaration lives in `forFirefox()` in
-`scripts/pack-extension.mjs`.
+`scripts/extension/pack.mjs`.
 
 **Notes to reviewer**
 
 ```
-The extension has no server and sends nothing over the network. It talks only to com.universaldownloader.bridge, a native messaging host installed by the Universal Downloader desktop application on the same computer (free, open source: https://github.com/unsalable/downloader/releases/tag/latest). No site account is needed to test it: play a video on any site, click the toolbar icon, press Get. Three switches in the popup, "YouTube session", "TikTok session" and "Session on other sites", are off until the user turns them on. The first two each let the extension read that one site's cookies (youtube.com or tiktok.com) and pass them to that application, so it can download members-only YouTube videos the user pays for and age-restricted TikTok posts the user's own account can see. "Session on other sites" reads the cookies of one site only when the user presses Get on that site's page -- the page's registrable domain, never YouTube's or TikTok's -- and the application keeps them, encrypted, for at most an hour. Turning a switch off tells the application to delete what it holds. No source file is minified or generated.
+The extension has no server and sends nothing over the network. It talks only to com.universaldownloader.bridge, a native messaging host installed by the Universal Media Downloader+ desktop application on the same computer (free, open source: https://github.com/zearkreast/downloader-plus/releases/tag/latest). No site account is needed to test it: play a video on any site, click the toolbar icon, press Get. Three switches in the popup, "YouTube session", "TikTok session" and "Session on other sites", are off until the user turns them on. The first two each let the extension read that one site's cookies (youtube.com or tiktok.com) and pass them to that application, so it can download members-only YouTube videos the user pays for and age-restricted TikTok posts the user's own account can see. "Session on other sites" reads the cookies of one site only when the user presses Get on that site's page -- the page's registrable domain, never YouTube's or TikTok's -- and the application keeps them, encrypted, for at most an hour. Turning a switch off tells the application to delete what it holds. No source file is minified or generated.
 ```
 
 **Version notes.** For addons.mozilla.org, which has 1.0.7:
@@ -316,7 +316,7 @@ The extension has no server and sends nothing over the network. It talks only to
 The notes 1.0.7 went out with:
 
 ```
-1.0.7: Get opens the video in the app, where the quality is chosen before it downloads. "TikTok session" lends the browser's TikTok sign-in for age-restricted posts, and "Other sites" lends the sign-in of the site Get is pressed on, for that download. YouTube's and TikTok's switches show on their own sites. Each sends only to the Universal Downloader application on this computer.
+1.0.7: Get opens the video in the app, where the quality is chosen before it downloads. "TikTok session" lends the browser's TikTok sign-in for age-restricted posts, and "Other sites" lends the sign-in of the site Get is pressed on, for that download. YouTube's and TikTok's switches show on their own sites. Each sends only to the Universal Media Downloader+ application on this computer.
 ```
 
 ---
@@ -329,13 +329,13 @@ These are the same statements as section 3, for the store build, not different o
 **Single purpose**
 
 ```
-Sending the videos playing in the user's browser to the Universal Downloader desktop application, which the user installed on the same computer; the application opens the video, and the user chooses the quality and the download there. The extension itself downloads nothing.
+Sending the videos playing in the user's browser to the Universal Media Downloader+ desktop application, which the user installed on the same computer; the application opens the video, and the user chooses the quality and the download there. The extension itself downloads nothing.
 ```
 
 **Permission: webRequest**
 
 ```
-To see which videos and sounds a tab plays. The extension looks at the response headers of tabs' media, XHR and fetch requests (address, content type, size) and adds the ones carrying video or audio — HLS and DASH streams, video and audio files — to that tab's list. It does not block, modify or redirect any request; it only reads response headers. The list is kept in the browser's session storage, dropped when the tab moves to another page or closes, and passed nowhere but to the Universal Downloader application on the same computer: the first few listed items while the popup is open, so the application can say how each would download, and an item the user presses Get on.
+To see which videos and sounds a tab plays. The extension looks at the response headers of tabs' media, XHR and fetch requests (address, content type, size) and adds the ones carrying video or audio — HLS and DASH streams, video and audio files — to that tab's list. It does not block, modify or redirect any request; it only reads response headers. The list is kept in the browser's session storage, dropped when the tab moves to another page or closes, and passed nowhere but to the Universal Media Downloader+ application on the same computer: the first few listed items while the popup is open, so the application can say how each would download, and an item the user presses Get on.
 ```
 
 **Permission: scripting**
@@ -353,7 +353,7 @@ Videos come from whatever servers a site uses (CDNs, player domains), so seeing 
 **Permission: nativeMessaging**
 
 ```
-The only channel this extension communicates over. It sends the addresses of the first few videos listed in the popup (so the application can say at what quality, in what format and at roughly what size each would download) and the address of the video the user pressed Get on to com.universaldownloader.bridge, a native messaging host installed by the Universal Downloader desktop application, using Chrome's stdio channel. Chrome starts that host itself and only for this extension's ID. Nothing listens on a network port; the extension has no server.
+The only channel this extension communicates over. It sends the addresses of the first few videos listed in the popup (so the application can say at what quality, in what format and at roughly what size each would download) and the address of the video the user pressed Get on to com.universaldownloader.bridge, a native messaging host installed by the Universal Media Downloader+ desktop application, using Chrome's stdio channel. Chrome starts that host itself and only for this extension's ID. Nothing listens on a network port; the extension has no server.
 ```
 
 **Permission: storage**
