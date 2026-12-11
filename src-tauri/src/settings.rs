@@ -60,6 +60,10 @@ pub struct Settings {
     pub notifications_enabled: bool,
     pub notify_on_complete: bool,
     pub notify_on_error: bool,
+    /// Share through Windows' share sheet instead of the app's own dialog.
+    /// Defaulted so settings saved without it still parse.
+    #[serde(default)]
+    pub use_system_share: bool,
 
     // Downloads
     pub download_dir: String,
@@ -124,6 +128,7 @@ impl Default for Settings {
             notifications_enabled: true,
             notify_on_complete: true,
             notify_on_error: true,
+            use_system_share: false,
 
             download_dir: paths::default_download_dir().to_string_lossy().into_owned(),
             default_mode: DownloadMode::Video,

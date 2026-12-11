@@ -3,6 +3,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { flushSync } from 'react-dom';
 
 import { DesktopUpdater } from '@/components/DesktopUpdater';
+import { ShareDialog } from '@/components/ShareDialog';
 import { UpdatePrompt } from '@/components/UpdatePrompt';
 import { WelcomeScreen } from '@/components/WelcomeScreen';
 import { IntroBoundary } from '@/components/intro/IntroBoundary';
@@ -883,6 +884,7 @@ export function App() {
       ) : (
         <DesktopUpdater />
       )}
+      {!IS_MOBILE && <ShareDialog />}
 
       <AnimatePresence>
         {introShown && (
