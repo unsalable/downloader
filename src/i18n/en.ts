@@ -272,6 +272,8 @@ export const en = {
   'settings.closeToTray': 'Close to tray',
   'settings.closeToTrayHint':
     'Closing the window does not quit; downloads keep running in the background.',
+  'settings.systemShare': 'Use the Windows share window',
+  'settings.systemShareHint': "When off, Share opens the app's own window.",
   'settings.clipboard': 'Clipboard monitoring',
   'settings.clipboardHint': 'Offer to analyze media links you copy elsewhere.',
   'settings.notifications': 'Notifications',

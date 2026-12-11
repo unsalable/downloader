@@ -3,13 +3,16 @@ import { useCallback, useRef, useState } from 'react';
 import { problemFrom, type FileAction, type FileProblem } from '@/lib/fileProblem';
 import { IS_MOBILE } from '@/lib/platform';
 import * as ipc from '@/services/ipc';
+import { useSettingsStore } from '@/stores/useSettingsStore';
 import { useShareStore } from '@/stores/useShareStore';
 
 const RUN: Record<FileAction, (path: string) => Promise<void>> = {
   open: ipc.openFile,
   reveal: ipc.revealFile,
   share: async (path) => {
-    if (IS_MOBILE) return ipc.shareFile(path);
+    if (IS_MOBILE || useSettingsStore.getState().settings?.useSystemShare) {
+      return ipc.shareFile(path);
+    }
     await ipc.checkShareable(path);
     useShareStore.getState().show(path);
   },

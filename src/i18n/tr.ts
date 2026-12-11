@@ -266,6 +266,8 @@ export const tr: Record<TranslationKey, string> = {
   'settings.closeToTray': 'Kapatınca tepsiye gönder',
   'settings.closeToTrayHint':
     'Pencereyi kapatmak uygulamadan çıkmaz; indirmeler arka planda sürer.',
+  'settings.systemShare': 'Windows paylaşım penceresini kullan',
+  'settings.systemShareHint': 'Kapalıyken Paylaş, uygulamanın kendi penceresini açar.',
   'settings.clipboard': 'Pano izleme',
   'settings.clipboardHint': 'Kopyaladığın medya bağlantılarını analiz etmeyi öner.',
   'settings.notifications': 'Bildirimler',

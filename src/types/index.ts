@@ -593,6 +593,8 @@ export interface Settings {
   notificationsEnabled: boolean;
   notifyOnComplete: boolean;
   notifyOnError: boolean;
+  /** Windows' share sheet instead of the app's own dialog. Desktop only. */
+  useSystemShare: boolean;
 
   // Downloads
   downloadDir: string;

@@ -10,8 +10,8 @@ import { platform } from '@tauri-apps/plugin-os';
  * the share sheet.
  *
  * Opening and showing a finished file do not branch on it: the backend does
- * each the way its own platform does. Sharing does: only a phone has the
- * system's share sheet, the desktop shows the app's own (see `useFileActions`).
+ * each the way its own platform does. Sharing does: a phone always uses the
+ * system's share sheet, the desktop only if asked to (see `useFileActions`).
  */
 export const IS_MOBILE: boolean = (() => {
   try {

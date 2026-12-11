@@ -723,8 +723,8 @@ pub fn preview_filename(template: String) -> String {
 // -- finished files --------------------------------------------------------
 //
 // Opening, showing and sharing a file the app wrote, on every platform; see
-// `files` for why the webview may not open paths itself. All are async, so a
-// drive that is slow to answer does not hold up the main thread.
+// `files` for why the webview may not open paths itself. All are async:
+// a sync command runs on the main thread, and sharing on Windows waits for it.
 
 #[tauri::command]
 pub async fn open_file(app: AppHandle, path: String) -> AppResult<()> {

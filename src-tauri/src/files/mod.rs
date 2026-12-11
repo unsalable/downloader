@@ -28,6 +28,9 @@ use tauri::AppHandle;
 
 use crate::error::{AppError, AppResult};
 
+#[cfg(windows)]
+mod windows_share;
+
 /// Every kind of file this app writes: the containers a download, a conversion
 /// or an export ends in, and the pictures a gallery saves. A download keeps the
 /// extension yt-dlp reported for its stream, so the list is generous. Nothing
@@ -173,7 +176,7 @@ pub async fn reveal(app: AppHandle, raw: String) -> AppResult<()> {
     }
 }
 
-/// Hand a finished file to another app through the phone's share sheet.
+/// Hand a finished file to another app through the system's share sheet.
 /// Held to the same list as opening: the database or the browser link's
 /// session file must not be one press on the page away from another app.
 pub async fn share(app: AppHandle, raw: String) -> AppResult<()> {
@@ -182,10 +185,14 @@ pub async fn share(app: AppHandle, raw: String) -> AppResult<()> {
     {
         crate::android::share_file(app, file.to_string_lossy().into_owned()).await
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(windows)]
+    {
+        windows_share::show(&app, file).await
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         let _ = (app, file);
-        Err(AppError::Other("the system share sheet is only used on a phone".into()))
+        Err(AppError::Other("sharing is not available on this system".into()))
     }
 }
 

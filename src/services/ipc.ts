@@ -250,7 +250,7 @@ export const sweepTempFiles = () => invoke<number>('sweep_temp_files');
 export const openFile = (path: string) => invoke<void>('open_file', { path });
 /** Selects it in its folder; a phone opens its Downloads view instead. */
 export const revealFile = (path: string) => invoke<void>('reveal_file', { path });
-/** Android's share sheet. */
+/** The system's share sheet: Windows' own, or Android's chooser. */
 export const shareFile = (path: string) => invoke<void>('share_file', { path });
 /** Resolves when the file is there to be shared. */
 export const checkShareable = (path: string) => invoke<void>('check_shareable', { path });
