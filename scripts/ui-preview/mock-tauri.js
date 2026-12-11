@@ -1419,6 +1419,9 @@
     open_file: ({ path }) => fileAnswer(path),
     reveal_file: ({ path }) => fileAnswer(path),
     share_file: ({ path }) => fileAnswer(path),
+    check_shareable: ({ path }) => fileAnswer(path),
+    copy_file: ({ path }) => fileAnswer(path),
+    share_to: ({ path }) => fileAnswer(path),
     open_log_dir: () => null,
 
     platform_open_app_settings: () => null,
